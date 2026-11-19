@@ -14,13 +14,13 @@ import (
 func (s *Service) putSmallObject(ctx context.Context, key string, data []byte, contentType string) error {
 	sum := md5.Sum(data) //nolint:gosec // see import
 
-	info, err := s.MinioClient.StatObject(ctx, s.Bucket, key, minio.StatObjectOptions{})
+	info, err := s.MinioClient.StatObject(ctx, s.Bucket, s.s3Key(key), minio.StatObjectOptions{})
 	if err == nil && info.ETag == hex.EncodeToString(sum[:]) &&
 		info.ContentType == contentType && info.Metadata.Get("Content-Encoding") == "" {
 		return nil
 	}
 
-	_, err = s.MinioClient.PutObject(ctx, s.Bucket, key, bytes.NewReader(data), int64(len(data)),
+	_, err = s.MinioClient.PutObject(ctx, s.Bucket, s.s3Key(key), bytes.NewReader(data), int64(len(data)),
 		minio.PutObjectOptions{
 			ContentType: contentType,
 			// Avoids aws-chunked over plain HTTP, which RGW before ceph#64440 serves back.

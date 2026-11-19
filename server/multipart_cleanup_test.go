@@ -112,6 +112,102 @@ func TestMultipartCleanup(t *testing.T) {
 	}
 }
 
+func TestMultipartCleanupPrefix(t *testing.T) {
+	t.Parallel()
+
+	service := createTestService(t)
+	defer service.Close()
+	service.S3Prefix = "caches/nix"
+
+	ctx, cancel := context.WithTimeout(t.Context(), testwait.Hung)
+	defer cancel()
+
+	// Create a pending closure with multipart upload
+	closureHash := "dadb44fdadb44fdadb44fdadb44f0000"
+	closureKey := closureHash + ".narinfo"
+	narKey := narKeyFor(closureHash)
+
+	// Use a large NarSize to ensure multipart upload is used
+	largeNarSize := uint64(100 * 1024 * 1024) // 100MB
+
+	objects := []map[string]any{
+		{"key": closureKey, "type": "narinfo", "refs": []string{narKey}},
+		{"key": narKey, "type": "nar", "refs": []string{}, "nar_size": largeNarSize},
+	}
+
+	// Create pending closure (this initiates multipart upload)
+	pendingClosureResponse := createPendingClosure(t, service, map[string]any{
+		"closure": closureKey,
+		"objects": objects,
+	})
+
+	// Verify that we got a multipart upload
+	narPendingObject, exists := pendingClosureResponse.PendingObjects[narKey]
+	if !exists {
+		t.Fatalf("NAR object not found in pending objects")
+	}
+
+	if narPendingObject.MultipartInfo == nil {
+		t.Fatalf("Expected multipart upload for NAR file, got presigned URL instead")
+	}
+
+	uploadID := narPendingObject.MultipartInfo.UploadID
+	if uploadID == "" {
+		t.Fatalf("Upload ID is empty")
+	}
+
+	// Verify the upload exists in S3
+	coreClient := minio.Core{Client: service.MinioClient}
+	_, err := coreClient.ListObjectParts(ctx, service.Bucket, service.S3Prefix+"/"+narKey, uploadID, 0, 10)
+	ok(t, err) // Should not error if upload exists
+
+	// Don't complete the upload - simulate an abandoned upload
+
+	// Wait a bit to ensure the cleanup will catch it
+	time.Sleep(100 * time.Millisecond)
+
+	// With S3 unreachable the abort fails, so the closure and row must survive.
+	good := service.MinioClient
+	service.MinioClient = brokenS3Client(t)
+
+	testRequest(t, &TestRequest{
+		method:  "DELETE",
+		path:    "/api/pending_closures?older-than=0s",
+		handler: service.CleanupPendingClosuresHandler,
+	})
+
+	service.MinioClient = good
+
+	var rows int
+	ok(t, service.Pool.QueryRow(ctx, "SELECT count(*) FROM multipart_uploads WHERE upload_id = $1", uploadID).Scan(&rows))
+
+	if rows != 1 {
+		t.Fatalf("multipart upload row dropped although the abort failed (rows=%d)", rows)
+	}
+
+	_, err = coreClient.ListObjectParts(ctx, service.Bucket, service.S3Prefix+"/"+narKey, uploadID, 0, 10)
+	ok(t, err) // still live: nothing aborted it
+
+	// Call cleanup with 0 duration (cleans everything)
+	testRequest(t, &TestRequest{
+		method:  "DELETE",
+		path:    "/api/pending_closures?older-than=0s",
+		handler: service.CleanupPendingClosuresHandler,
+	})
+
+	// Verify the upload was aborted in S3
+	_, err = coreClient.ListObjectParts(ctx, service.Bucket, service.S3Prefix+"/"+narKey, uploadID, 0, 10)
+	if err == nil {
+		t.Error("Expected error when listing parts of aborted upload, but got none")
+	}
+
+	ok(t, service.Pool.QueryRow(ctx, "SELECT count(*) FROM pending_closures").Scan(&rows))
+
+	if rows != 0 {
+		t.Errorf("%d pending closure(s) left after a successful cleanup", rows)
+	}
+}
+
 // If the request is cancelled after S3 opened the upload but before the row is
 // stored, the upload must still be aborted. Nothing else can find it.
 func TestMultipartUploadAbortedWhenCancelledBeforeRecorded(t *testing.T) {
@@ -168,6 +264,66 @@ func TestMultipartUploadAbortedWhenCancelledBeforeRecorded(t *testing.T) {
 	}
 
 	for upload := range testRustfsServer.Client(t).ListIncompleteUploads(t.Context(), service.Bucket, narKey, true) {
+		ok(t, upload.Err)
+		t.Errorf("multipart upload %s left open in S3 with no row to find it by", upload.UploadID)
+	}
+}
+
+func TestMultipartUploadAbortedWhenCancelledBeforeRecordedS3Prefix(t *testing.T) {
+	t.Parallel()
+
+	service := createTestService(t)
+	defer service.Close()
+	service.S3Prefix = "caches/nix"
+
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	defer cancelReq()
+
+	var aborts atomic.Int32
+
+	service.MinioClient = interceptedS3Client(t, func(r *http.Request, next http.RoundTripper) (*http.Response, error) {
+		if r.Method == http.MethodDelete && r.URL.Query().Has("uploadId") {
+			aborts.Add(1)
+		}
+
+		resp, err := next.RoundTrip(r)
+		if err != nil || r.Method != http.MethodPost || !r.URL.Query().Has("uploads") {
+			return resp, err //nolint:wrapcheck // transparent
+		}
+
+		// Cancel after S3 opened the upload and before the server records it.
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+
+		if err != nil {
+			return nil, err //nolint:wrapcheck // transparent
+		}
+
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+
+		cancelReq()
+
+		return resp, nil
+	})
+
+	hash := strings.Repeat("d", 32)
+	narKey := narKeyFor(hash)
+
+	w := httptest.NewRecorder()
+	service.CreatePendingClosureHandler(w, httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/api/pending_closures",
+		strings.NewReader(`{"closure":"`+hash+`.narinfo","objects":[`+
+			`{"key":"`+hash+`.narinfo","type":"narinfo","refs":["`+narKey+`"]},`+
+			`{"key":"`+narKey+`","type":"nar","refs":[],"nar_size":104857600}]}`)))
+
+	if w.Code == http.StatusOK {
+		t.Fatalf("request succeeded although it was cancelled: %s", w.Body.String())
+	}
+
+	if n := aborts.Load(); n != 1 {
+		t.Errorf("%d abort request(s) reached S3, want 1", n)
+	}
+
+	for upload := range testRustfsServer.Client(t).ListIncompleteUploads(t.Context(), service.Bucket, service.S3Prefix+"/"+narKey, true) {
 		ok(t, upload.Err)
 		t.Errorf("multipart upload %s left open in S3 with no row to find it by", upload.UploadID)
 	}

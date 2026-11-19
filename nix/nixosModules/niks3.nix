@@ -213,6 +213,10 @@ let
     "--s3-bucket"
     cfg.s3.bucket
   ]
+  ++ lib.optionals (cfg.s3.prefix != null) [
+    "--s3-prefix"
+    cfg.s3.prefix
+  ]
   ++ lib.optionals (cfg.s3.region != "") [
     "--s3-region"
     cfg.s3.region
@@ -347,6 +351,13 @@ in
         default = null;
         example = "niks3-bucket";
         description = "S3 bucket name. If unset, $NIKS3_S3_BUCKET is used.";
+      };
+
+      prefix = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "caches/nix";
+        description = "S3 prefix within the bucket. If unset, $NIKS3_S3_PREFIX is used.";
       };
 
       region = lib.mkOption {

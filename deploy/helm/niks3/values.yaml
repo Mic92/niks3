@@ -24,6 +24,7 @@ s3:
   # `endpoint` is cluster-internal (e.g. rustfs.rustfs.svc:9000).
   publicURL: ""
   bucket: ""
+  prefix: ""
   region: ""
   useSSL: true
   bucketLookup: auto # auto | dns | path

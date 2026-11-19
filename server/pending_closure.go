@@ -90,7 +90,7 @@ func (s *Service) checkS3ObjectsExist(ctx context.Context, objectKeys []string) 
 				return fmt.Errorf("rate limiter: %w", err)
 			}
 
-			_, err := s.MinioClient.StatObject(ctx, s.Bucket, key, minio.StatObjectOptions{})
+			_, err := s.MinioClient.StatObject(ctx, s.Bucket, s.s3Key(key), minio.StatObjectOptions{})
 			if err != nil {
 				if isRateLimitError(err) {
 					s.S3RateLimiter.RecordThrottle()
@@ -465,7 +465,7 @@ func (s *Service) makePresignedURL(ctx context.Context, objectKey string, object
 
 	presignedURL, err := s.PresignClient.PresignedPutObject(ctx,
 		s.Bucket,
-		objectKey,
+		s.s3Key(objectKey),
 		maxSignedURLDuration)
 	if err != nil {
 		if isRateLimitError(err) {

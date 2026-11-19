@@ -223,6 +223,7 @@ func parseArgs() (*options, error) {
 	flag.BoolVar(&opts.S3UseIAM, "s3-use-iam", getEnvOrDefaultBool("NIKS3_S3_USE_IAM", false),
 		"Use IAM credentials from the environment (IRSA, EC2 instance profile, etc.) instead of static keys")
 	flag.StringVar(&opts.S3Bucket, "s3-bucket", getEnvOrDefault("NIKS3_S3_BUCKET", ""), "S3 bucket name")
+	flag.StringVar(&opts.S3Prefix, "s3-prefix", getEnvOrDefault("NIKS3_S3_PREFIX", ""), "S3 prefix within the bucket")
 	flag.StringVar(&opts.S3Region, "s3-region", getEnvOrDefault("NIKS3_S3_REGION", ""), "S3 region override (e.g., us-east-1, auto)")
 	flag.StringVar(&s3BucketLookup, "s3-bucket-lookup", getEnvOrDefault("NIKS3_S3_BUCKET_LOOKUP", "auto"),
 		"S3 bucket addressing style: auto (default), dns (virtual-host, e.g. CoreWeave), or path")

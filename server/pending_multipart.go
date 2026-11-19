@@ -92,7 +92,7 @@ func (s *Service) createMultipartUpload(ctx context.Context, pendingClosureID in
 	}
 
 	// Initiate multipart upload
-	uploadID, err := coreClient.NewMultipartUpload(ctx, s.Bucket, objectKey, minio.PutObjectOptions{
+	uploadID, err := coreClient.NewMultipartUpload(ctx, s.Bucket, s.s3Key(objectKey), minio.PutObjectOptions{
 		ContentType: "application/octet-stream",
 	})
 	if err != nil {
@@ -151,7 +151,7 @@ func abortSucceeded(err error) bool {
 // abortMultipartUpload aborts an upload we cannot hand out. Failures are logged.
 // An upload that no longer exists is fine.
 func (s *Service) abortMultipartUpload(ctx context.Context, coreClient minio.Core, objectKey, uploadID string) {
-	err := coreClient.AbortMultipartUpload(ctx, s.Bucket, objectKey, uploadID)
+	err := coreClient.AbortMultipartUpload(ctx, s.Bucket, s.s3Key(objectKey), uploadID)
 	if !abortSucceeded(err) {
 		slog.Warn("Failed to abort multipart upload", "key", objectKey, "upload_id", uploadID, "error", err)
 	}
@@ -177,7 +177,7 @@ func (s *Service) generatePartURLs(ctx context.Context, objectKey, uploadID stri
 		presignedURL, err := s.PresignClient.Presign(ctx,
 			"PUT",
 			s.Bucket,
-			objectKey,
+			s.s3Key(objectKey),
 			maxSignedURLDuration,
 			reqParams)
 		if err != nil {
