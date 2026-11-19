@@ -60,6 +60,9 @@
         "bucket": {
           "type": "string"
         },
+        "prefix": {
+          "type": "string"
+        },
         "region": {
           "type": "string"
         },

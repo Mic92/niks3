@@ -285,7 +285,7 @@ func (s *Service) ReadProxyHandler(w http.ResponseWriter, r *http.Request) {
 // redirectToS3 sends the client to a presigned URL for key. Presigning is
 // local; a missing object 404s from S3 rather than from here.
 func (s *Service) redirectToS3(w http.ResponseWriter, r *http.Request, key string) {
-	presigned, err := s.PresignClient.PresignedGetObject(r.Context(), s.Bucket, key, s.ReadRedirectTTL, nil)
+	presigned, err := s.PresignClient.PresignedGetObject(r.Context(), s.Bucket, s.s3Key(key), s.ReadRedirectTTL, nil)
 	if err != nil {
 		slog.Error("Failed to presign S3 object", "key", key, "error", err)
 		http.Error(w, "Bad Gateway", http.StatusBadGateway)
@@ -301,7 +301,7 @@ func (s *Service) redirectToS3(w http.ResponseWriter, r *http.Request, key strin
 }
 
 func (s *Service) handleProxyHead(w http.ResponseWriter, r *http.Request, key string) {
-	objInfo, err := s.MinioClient.StatObject(r.Context(), s.Bucket, key, minio.StatObjectOptions{})
+	objInfo, err := s.MinioClient.StatObject(r.Context(), s.Bucket, s.s3Key(key), minio.StatObjectOptions{})
 	if err != nil {
 		s.handleProxyS3Error(w, err, key)
 
@@ -324,7 +324,7 @@ func (s *Service) handleProxyHead(w http.ResponseWriter, r *http.Request, key st
 func (s *Service) handleProxyGet(w http.ResponseWriter, r *http.Request, key string) {
 	// First stat the object to get metadata and handle conditional requests
 	// before committing to a full GET.
-	objInfo, err := s.MinioClient.StatObject(r.Context(), s.Bucket, key, minio.StatObjectOptions{})
+	objInfo, err := s.MinioClient.StatObject(r.Context(), s.Bucket, s.s3Key(key), minio.StatObjectOptions{})
 	if err != nil {
 		s.handleProxyS3Error(w, err, key)
 
@@ -389,7 +389,7 @@ func (s *Service) handleProxyGet(w http.ResponseWriter, r *http.Request, key str
 	// Client.GetObject is lazy and only sends the request on the first Read,
 	// after the headers are written. Core.GetObject sends it now, so a missing
 	// object is a 404 and a throttle reaches the rate limiter.
-	obj, _, _, err := minio.Core{Client: s.MinioClient}.GetObject(r.Context(), s.Bucket, key, getOpts)
+	obj, _, _, err := minio.Core{Client: s.MinioClient}.GetObject(r.Context(), s.Bucket, s.s3Key(key), getOpts)
 	if err != nil {
 		s.handleProxyS3Error(w, err, key)
 
