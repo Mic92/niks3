@@ -103,6 +103,37 @@ FOR KEY SHARE OF o;
 SELECT key FROM objects
 WHERE key = any($1::varchar []) AND deleted_at IS NULL;
 
+-- name: MarkLostObjects :exec
+-- Tombstones the objects a verifying push asks to upload again, as S3 lost
+-- them or a NAR they refer to, so that any push counts them as absent and
+-- uploads them again. An object given with refs
+-- is tombstoned only while its row still has them: another push may have
+-- uploaded and committed it since they were read. One committed again with
+-- the same refs is tombstoned all the same. A row for which another push
+-- holds a pending row is left: that push may commit it without an upload.
+-- A row that is tombstoned already is left with its marks.
+-- Rows are locked in byte order, as in commit_pending_closure.
+WITH lost AS (
+    SELECT o.key
+    FROM objects AS o
+    INNER JOIN jsonb_to_recordset(sqlc.arg(objects)::jsonb) AS t (key varchar, refs varchar []) ON t.key = o.key
+    WHERE (t.refs IS NULL OR o.refs = t.refs)
+      AND o.deleted_at IS NULL
+      AND NOT EXISTS (
+          SELECT 1 FROM pending_objects AS po
+          WHERE po.key = o.key AND po.pending_closure_id <> sqlc.arg(push_id)::bigint
+      )
+    ORDER BY o.key COLLATE "C"
+    FOR NO KEY UPDATE OF o
+)
+
+UPDATE objects AS o
+SET
+    deleted_at = timezone('UTC', now()),
+    first_deleted_at = timezone('UTC', now())
+FROM lost
+WHERE o.key = lost.key;
+
 -- name: TouchLiveClosures :many
 -- Rows younger than ten minutes keep their age, since GC cuts off by days.
 -- Locking in byte order stops overlapping callers from deadlocking, and waits
@@ -142,11 +173,12 @@ SELECT
 FROM pending_objects AS po
 WHERE po.key = sqlc.arg(key)::varchar AND po.pending_closure_id = sqlc.arg(pending_closure_id)::bigint
 ON CONFLICT (key) DO UPDATE SET
-    refs = (
-        SELECT ARRAY(
-            SELECT DISTINCT unnest(objects.refs || excluded.refs)
-        )
-    ),
+    -- As in commit_pending_closure: a tombstoned object was uploaded again
+    -- and gets the new references.
+    refs = CASE
+        WHEN objects.deleted_at IS NOT NULL THEN excluded.refs
+        ELSE ARRAY(SELECT DISTINCT unnest(objects.refs || excluded.refs))
+    END,
     size = coalesce(objects.size, excluded.size),
     deleted_at = NULL,
     first_deleted_at = NULL;
@@ -321,7 +353,9 @@ stale_objects AS (
 -- committed during the first mark is a root of the second.
 UPDATE objects
 SET
-    deleted_at = ct.now,
+    -- A verifying push may have tombstoned the row after this statement
+    -- began: deleted_at never falls before first_deleted_at.
+    deleted_at = GREATEST(ct.now, first_deleted_at),
     first_deleted_at = COALESCE(first_deleted_at, ct.now)
 FROM stale_objects, ct
 WHERE objects.key = stale_objects.key;

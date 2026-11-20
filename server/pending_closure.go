@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -140,7 +141,7 @@ func createPendingClosureInner(
 		return nil, err
 	}
 
-	uploadObjects, err := s.objectsToUpload(ctx, pool, recorded, objectsMap, verifyS3)
+	uploadObjects, err := s.objectsToUpload(ctx, pool, pendingClosure.ID, recorded, objectsMap, verifyS3)
 	if err != nil {
 		// The client gets no response and never commits, so drop the rows.
 		if delErr := pg.New(pool).DeletePendingClosure(context.WithoutCancel(ctx), pendingClosure.ID); delErr != nil {
@@ -248,6 +249,7 @@ func insertPendingClosure(
 func (s *Service) objectsToUpload(
 	ctx context.Context,
 	pool *pgxpool.Pool,
+	pushID int64,
 	recorded []pg.InsertPendingObjectsParams,
 	objectsMap map[string]objectWithRefs,
 	verifyS3 bool,
@@ -277,7 +279,12 @@ func (s *Service) objectsToUpload(
 			return nil, err
 		}
 
-		if err := s.dropStaleNarinfos(ctx, present, existingObjects, objectsMap); err != nil {
+		lostNars, err := s.dropStaleNarinfos(ctx, present, existingObjects, objectsMap)
+		if err != nil {
+			return nil, err
+		}
+
+		if err := markLost(ctx, pool, pushID, existingObjects, present, lostNars); err != nil {
 			return nil, err
 		}
 	}
@@ -293,24 +300,98 @@ func (s *Service) objectsToUpload(
 	return uploadObjects, nil
 }
 
+// markLost tombstones the rows of what a verifying push asks to upload
+// again: the files S3 lost, the narinfos that refer to a NAR S3 lost, with
+// their listings, and the rows of those NARs. Like a row GC marked, a
+// tombstoned row is absent: a later push uploads it again, a claim of its
+// narinfo key is won rather than answered as published, and the commit or
+// the registration of an upload sets its refs to those of the push. A row
+// read tombstoned is left: the push did not ask S3 for it, and another push
+// may have uploaded it since. A row the push read is tombstoned only while
+// it still has the refs read. One that was committed again with the same
+// refs, as the same build, is tombstoned all the same: the push then wins
+// its narinfo, and the claim deletes the narinfo file published meanwhile.
+// A row another push holds a pending row for is left, as the mark leaves
+// it: that push may commit it without an upload. The recording lock is held
+// meanwhile, so that every pending row a push recorded is seen and a push
+// that records later reads the tombstone. A pending row a claim adds for a
+// claimed NAR is not recorded under that lock.
+func markLost(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	pushID int64,
+	existingObjects []pg.GetExistingObjectsRow,
+	present map[string]bool,
+	lostNars []string,
+) error {
+	type object struct {
+		Key  string   `json:"key"`
+		Refs []string `json:"refs"`
+	}
+
+	lost := make([]object, 0, len(lostNars))
+
+	for _, obj := range existingObjects {
+		if !obj.DeletedAt.Valid && !present[obj.Key] {
+			lost = append(lost, object{Key: obj.Key, Refs: obj.Refs})
+		}
+	}
+
+	for _, nar := range lostNars {
+		lost = append(lost, object{Key: nar})
+	}
+
+	if len(lost) == 0 {
+		return nil
+	}
+
+	encoded, err := json.Marshal(lost)
+	if err != nil {
+		return fmt.Errorf("failed to encode objects S3 lost: %w", err)
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to start transaction: %w", err)
+	}
+
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	queries := pg.New(tx)
+
+	if err := queries.AwaitRecordingPushes(ctx, recordingPushesLockKey); err != nil {
+		return fmt.Errorf("failed to wait for recording pushes: %w", err)
+	}
+
+	if err := queries.MarkLostObjects(ctx, pg.MarkLostObjectsParams{Objects: encoded, PushID: pushID}); err != nil {
+		return fmt.Errorf("failed to mark objects S3 lost: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("failed to commit transaction: %w", err)
+	}
+
+	return nil
+}
+
 // dropStaleNarinfos marks for re-upload narinfos (and their listings) that may point
 // at a NAR S3 has lost. The database records every NAR ever pushed for a
 // store path in the narinfo's refs, but the narinfo in S3 names only one of
 // them, and we cannot tell which without reading it. So any lost NAR marks
 // the narinfo as stale. NARs carried by this push are skipped because they
-// will be in S3 again afterwards.
+// will be in S3 again afterwards. It returns the NARs S3 has lost.
 func (s *Service) dropStaleNarinfos(
 	ctx context.Context,
 	present map[string]bool,
 	existingObjects []pg.GetExistingObjectsRow,
 	objectsMap map[string]objectWithRefs,
-) error {
+) ([]string, error) {
 	narsByNarinfo := make(map[string][]string)
 
 	var nars []string
 
 	for _, obj := range existingObjects {
-		if !present[obj.Key] || objectsMap[obj.Key].Type != objectTypeNarinfo {
+		if obj.DeletedAt.Valid || objectsMap[obj.Key].Type != objectTypeNarinfo {
 			continue
 		}
 
@@ -323,12 +404,12 @@ func (s *Service) dropStaleNarinfos(
 	}
 
 	if len(nars) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	missing, err := s.checkS3ObjectsExist(ctx, nars)
 	if err != nil {
-		return fmt.Errorf("failed to verify recorded NARs in S3: %w", err)
+		return nil, fmt.Errorf("failed to verify recorded NARs in S3: %w", err)
 	}
 
 	for narinfo, refs := range narsByNarinfo {
@@ -346,7 +427,7 @@ func (s *Service) dropStaleNarinfos(
 		}
 	}
 
-	return nil
+	return slices.Collect(maps.Keys(missing)), nil
 }
 
 // dropMissingFromS3 removes from present the keys S3 does not have.

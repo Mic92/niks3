@@ -7,7 +7,9 @@ import (
 	"maps"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Mic92/niks3/api"
 	"github.com/Mic92/niks3/server"
@@ -388,5 +390,636 @@ func TestClaim_CollectedWithItsObjects(t *testing.T) {
 
 	if n := countRows(t, service, `SELECT count(*) FROM publish_claims`); n != 0 {
 		t.Fatalf("%d claims left after their objects were collected", n)
+	}
+}
+
+// verifyingPush creates a push of bld that asks the server to check S3.
+func verifyingPush(t *testing.T, service *server.Service, bld build) server.PendingClosureResponse {
+	t.Helper()
+
+	objects := make([]map[string]any, 0, 2*len(bld.outputs))
+	for out, key := range bld.keys() {
+		objects = append(objects,
+			map[string]any{"key": key, "type": "narinfo", "refs": []string{bld.nars[out]}},
+			map[string]any{"key": bld.nars[out], "type": "nar", "refs": []string{}})
+	}
+
+	body, err := json.Marshal(map[string]any{"roots": bld.keys(), "verify_s3": true, "objects": objects})
+	ok(t, err)
+
+	rr := testRequest(t, &TestRequest{method: "POST", path: "/api/pushes", body: body, handler: service.CreatePushHandler})
+
+	var resp server.PendingClosureResponse
+
+	ok(t, json.Unmarshal(rr.Body.Bytes(), &resp))
+
+	return resp
+}
+
+// putObject puts a file under key into the bucket, as an upload would.
+func putObject(t *testing.T, service *server.Service, key string) {
+	t.Helper()
+
+	_, err := service.MinioClient.PutObject(t.Context(), service.Bucket, key,
+		bytes.NewReader([]byte("x")), 1, minio.PutObjectOptions{})
+	ok(t, err)
+}
+
+// commit pushes, signs and commits bld.
+func (bld build) commit(t *testing.T, service *server.Service) {
+	t.Helper()
+
+	id := bld.push(t, service)
+	bld.sign(t, service, id)
+	completePush(t, service, id)
+}
+
+// S3 lost the NAR of a committed build. A verifying push of another build
+// is told to upload the narinfo again, so it publishes its own build, and
+// the narinfo row then refers to the NAR the narinfo file names.
+func TestClaim_LostBuildIsReplaced(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	lost, next := newBuild(1, 1, 1), newBuild(1, 2, 1)
+	key := lost.keys()[0]
+
+	lost.commit(t, service)
+	putObject(t, service, key)
+
+	resp := verifyingPush(t, service, next)
+
+	if _, pending := resp.PendingObjects[key]; !pending {
+		t.Fatalf("narinfo %s is not to be uploaded again: %v", key, resp.PendingObjects)
+	}
+
+	if told := next.sign(t, service, resp.ID); told[key] != next.nars[0] {
+		t.Fatalf("next build was told to publish %s, but S3 lost that NAR", told[key])
+	}
+
+	completePush(t, service, resp.ID)
+
+	if n := countRows(t, service, `SELECT count(*) FROM objects WHERE key = $1 AND refs = $2`, key, next.nars); n != 1 {
+		t.Errorf("narinfo %s does not refer to the NAR it was uploaded with alone", key)
+	}
+}
+
+// As above, with each upload registered before the push completes, as the
+// client does.
+func TestClaim_RegisteredLostBuildIsReplaced(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	lost, next := newBuild(1, 1, 1), newBuild(1, 2, 1)
+	key := lost.keys()[0]
+
+	lost.commit(t, service)
+	putObject(t, service, key)
+
+	resp := verifyingPush(t, service, next)
+	if told := next.sign(t, service, resp.ID); told[key] != next.nars[0] {
+		t.Fatalf("next build was told to publish %s, but S3 lost that NAR", told[key])
+	}
+
+	for _, k := range []string{next.nars[0], key} {
+		body, err := json.Marshal(map[string]any{"object_key": k, "push_id": resp.ID})
+		ok(t, err)
+		testRequest(t, &TestRequest{method: "POST", path: "/api/uploads/complete", body: body, handler: service.CompleteUploadHandler})
+	}
+
+	completePush(t, service, resp.ID)
+
+	if n := countRows(t, service, `SELECT count(*) FROM objects WHERE key = $1 AND refs = $2`, key, next.nars); n != 1 {
+		t.Errorf("narinfo %s does not refer to the NAR it was uploaded with alone", key)
+	}
+}
+
+// S3 lost the narinfo file of a committed build, not its NAR. A verifying
+// push of another build is told to upload the narinfo, and publishes its own.
+func TestClaim_LostNarinfoIsReplaced(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	lost, next := newBuild(1, 1, 1), newBuild(1, 2, 1)
+	key := lost.keys()[0]
+
+	lost.commit(t, service)
+	putObject(t, service, lost.nars[0])
+
+	resp := verifyingPush(t, service, next)
+
+	if _, pending := resp.PendingObjects[key]; !pending {
+		t.Fatalf("narinfo %s is not to be uploaded again: %v", key, resp.PendingObjects)
+	}
+
+	if told := next.sign(t, service, resp.ID); told[key] != next.nars[0] {
+		t.Errorf("next build was told to publish %s, whose narinfo S3 lost", told[key])
+	}
+}
+
+// A verifying push finds the lost NAR but never finishes. A later push of
+// the lost build that does not verify uploads the NAR again with its
+// narinfo.
+func TestClaim_LostNarIsUploadedAgain(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	lost, next := newBuild(1, 1, 1), newBuild(1, 2, 1)
+	key := lost.keys()[0]
+
+	lost.commit(t, service)
+	putObject(t, service, key)
+	verifyingPush(t, service, next)
+
+	again := createPush(t, service, lost.keys(), []map[string]any{
+		{"key": key, "type": "narinfo", "refs": []string{lost.nars[0]}},
+		{"key": lost.nars[0], "type": "nar", "refs": []string{}},
+	})
+
+	for _, k := range []string{key, lost.nars[0]} {
+		if _, pending := again.PendingObjects[k]; !pending {
+			t.Errorf("%s is not to be uploaded again, though S3 lost the NAR: %v", k, again.PendingObjects)
+		}
+	}
+}
+
+// GC marked a build. While a verifying push of it checks S3, another push
+// uploads the build again and commits it. The verifying push read the rows
+// tombstoned and did not ask S3 for them, so it leaves them.
+func TestClaim_RowUploadedAgainMeanwhileIsLeft(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	bld := newBuild(1, 1, 1)
+	keys := []string{bld.keys()[0], bld.nars[0]}
+
+	bld.commit(t, service)
+
+	testRequest(t, &TestRequest{
+		method:  "DELETE",
+		path:    "/api/closures?older-than=0s&failed-uploads-older-than=1h",
+		handler: service.CleanupClosuresOlder,
+	})
+
+	if status := waitForGC(t, service); status.State != api.GCTaskStateSucceeded {
+		t.Fatalf("garbage collection ended as %s", status.State)
+	}
+
+	var fired atomic.Bool
+
+	afterQuery(t, service, "GetExistingObjects", func() {
+		if fired.Swap(true) {
+			return
+		}
+
+		id := bld.push(t, service)
+
+		for _, key := range keys {
+			putObject(t, service, key)
+		}
+
+		completePush(t, service, id)
+	})
+
+	verifyingPush(t, service, bld)
+
+	if !fired.Load() {
+		t.Fatal("the build was not uploaded again while the verifying push checked S3")
+	}
+
+	if n := countRows(t, service, `SELECT count(*) FROM objects WHERE key = any($1) AND deleted_at IS NULL`, keys); n != len(keys) {
+		t.Errorf("%d of the %d rows uploaded again meanwhile are live", n, len(keys))
+	}
+}
+
+// Between a verifying push's read and its tombstone, a verifying push of a
+// client that does not claim uploads, registers and commits its own narinfo.
+// The row no longer has the refs the first push read, so that push leaves it.
+func TestClaim_BuildPublishedMeanwhileStays(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	lost, first, second := newBuild(1, 1, 1), newBuild(1, 2, 1), newBuild(1, 3, 1)
+	key := lost.keys()[0]
+
+	lost.commit(t, service)
+	putObject(t, service, key)
+
+	var fired atomic.Bool
+
+	afterQuery(t, service, "GetExistingObjects", func() {
+		if fired.Swap(true) {
+			return
+		}
+
+		resp := verifyingPush(t, service, first)
+		first.signAs(t, service, resp.ID, false)
+
+		for _, k := range []string{first.nars[0], key} {
+			putObject(t, service, k)
+
+			body, err := json.Marshal(map[string]any{"object_key": k, "push_id": resp.ID})
+			ok(t, err)
+			testRequest(t, &TestRequest{method: "POST", path: "/api/uploads/complete", body: body, handler: service.CompleteUploadHandler})
+		}
+
+		completePush(t, service, resp.ID)
+	})
+
+	verifyingPush(t, service, second)
+
+	if !fired.Load() {
+		t.Fatal("no push ran between the read and the tombstone")
+	}
+
+	if n := countRows(t, service, `SELECT count(*) FROM objects WHERE key = $1 AND $2 = any(refs)`, key, first.nars[0]); n != 1 {
+		t.Fatalf("narinfo %s does not refer to the NAR registered in between", key)
+	}
+
+	if n := countRows(t, service, `SELECT count(*) FROM objects WHERE key = $1 AND deleted_at IS NULL`, key); n != 1 {
+		t.Errorf("narinfo %s, published by another push since the push read it, was tombstoned", key)
+	}
+}
+
+// S3 lost the narinfo file and the NAR of a committed build. A verifying push
+// of another build finds both but never finishes. A later push of the lost
+// build that does not verify uploads the NAR again with its narinfo.
+func TestClaim_LostNarinfoAndNarAreUploadedAgain(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	lost, next := newBuild(1, 1, 1), newBuild(1, 2, 1)
+	key := lost.keys()[0]
+
+	lost.commit(t, service)
+	verifyingPush(t, service, next)
+
+	again := createPush(t, service, lost.keys(), []map[string]any{
+		{"key": key, "type": "narinfo", "refs": []string{lost.nars[0]}},
+		{"key": lost.nars[0], "type": "nar", "refs": []string{}},
+	})
+
+	for _, k := range []string{key, lost.nars[0]} {
+		if _, pending := again.PendingObjects[k]; !pending {
+			t.Errorf("%s is not to be uploaded again, though S3 lost it: %v", k, again.PendingObjects)
+		}
+	}
+}
+
+// S3 lost the narinfo file of a build, not its NAR. A verifying push
+// tombstones the narinfo; the row of the NAR, which S3 holds, stays live.
+func TestClaim_PresentRowStaysLive(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	bld := newBuild(1, 1, 1)
+	key := bld.keys()[0]
+
+	bld.commit(t, service)
+	putObject(t, service, bld.nars[0])
+	verifyingPush(t, service, bld)
+
+	if n := countRows(t, service, `SELECT count(*) FROM objects WHERE key = $1 AND deleted_at IS NOT NULL`, key); n != 1 {
+		t.Errorf("the narinfo S3 lost was not tombstoned")
+	}
+
+	if n := countRows(t, service, `SELECT count(*) FROM objects WHERE key = $1 AND deleted_at IS NULL`, bld.nars[0]); n != 1 {
+		t.Errorf("the row of the NAR S3 holds was tombstoned")
+	}
+}
+
+// S3 lost nothing: a verifying push neither waits for recording pushes nor
+// tombstones.
+func TestClaim_NothingLostNothingMarked(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	bld := newBuild(1, 1, 1)
+	bld.commit(t, service)
+	putObject(t, service, bld.keys()[0])
+	putObject(t, service, bld.nars[0])
+
+	beforeQuery(t, service, "AwaitRecordingPushes", func() {
+		t.Error("a verifying push that lost nothing waited for recording pushes")
+	})
+
+	if resp := verifyingPush(t, service, bld); len(resp.PendingObjects) != 0 {
+		t.Errorf("nothing is lost, but the push is to upload %v", resp.PendingObjects)
+	}
+}
+
+// A push of another build that does not verify is told the narinfo is cached
+// and holds a pending row for it. A verifying push then finds the NAR lost.
+// It leaves the row: the first push commits it without an upload, and a
+// tombstone would come back to life with that push's refs. It tombstones the
+// row of the lost NAR, which no push holds. A later verifying push is asked
+// for the narinfo again, and leaves the marks of the NAR's row as they are.
+func TestClaim_RowHeldByAnotherPushIsLeft(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	lost, other, next, later := newBuild(1, 1, 1), newBuild(1, 2, 1), newBuild(1, 3, 1), newBuild(1, 4, 1)
+	key := lost.keys()[0]
+
+	lost.commit(t, service)
+	putObject(t, service, key)
+
+	held := createPush(t, service, other.keys(), []map[string]any{
+		{"key": key, "type": "narinfo", "refs": []string{other.nars[0]}},
+		{"key": other.nars[0], "type": "nar", "refs": []string{}},
+	})
+	if _, pending := held.PendingObjects[key]; pending {
+		t.Fatalf("narinfo %s is to be uploaded by a push that does not verify", key)
+	}
+
+	putObject(t, service, other.nars[0])
+	verifyingPush(t, service, next)
+
+	if n := countRows(t, service, `SELECT count(*) FROM objects WHERE key = $1 AND deleted_at IS NULL`, key); n != 1 {
+		t.Errorf("narinfo %s was tombstoned though another push holds a pending row for it", key)
+	}
+
+	const mark = `SELECT coalesce(first_deleted_at::text, '') FROM objects WHERE key = $1`
+
+	var marked, after string
+
+	ok(t, service.Pool.QueryRow(t.Context(), mark, lost.nars[0]).Scan(&marked))
+
+	if marked == "" {
+		t.Errorf("the row of NAR %s, which S3 lost and no push holds, was not tombstoned", lost.nars[0])
+	}
+
+	completePush(t, service, held.ID)
+
+	if _, pending := verifyingPush(t, service, later).PendingObjects[key]; !pending {
+		t.Errorf("a later verifying push is not asked for narinfo %s, whose NAR S3 lost", key)
+	}
+
+	ok(t, service.Pool.QueryRow(t.Context(), mark, lost.nars[0]).Scan(&after))
+
+	if after != marked {
+		t.Errorf("the marks of NAR %s were set anew: first_deleted_at was %q and is %q", lost.nars[0], marked, after)
+	}
+}
+
+// advisoryLockWaiters counts the backends of the test's database that wait
+// for an advisory lock, as the recording lock is.
+const advisoryLockWaiters = `SELECT count(*) FROM pg_locks AS l
+	INNER JOIN pg_database AS d ON d.oid = l.database
+	WHERE d.datname = current_database() AND l.locktype = 'advisory' AND NOT l.granted`
+
+// A push is recording its pending rows while a verifying push is about to
+// tombstone a row it records. The verifying push waits until the rows are
+// committed, sees them, and leaves the row.
+func TestClaim_PushRecordingMeanwhileIsSeen(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	lost, other, next := newBuild(1, 1, 1), newBuild(1, 2, 1), newBuild(1, 3, 1)
+	key := lost.keys()[0]
+
+	lost.commit(t, service)
+	putObject(t, service, key)
+
+	var fired atomic.Bool
+
+	verified := make(chan struct{})
+
+	afterQuery(t, service, "RecordPendingObjects", func() {
+		if fired.Swap(true) {
+			return
+		}
+
+		go func() {
+			defer close(verified)
+
+			verifyingPush(t, service, next)
+		}()
+
+		// Until the verifying push waits for this push, or returns without waiting.
+		for countRows(t, service, advisoryLockWaiters) == 0 {
+			select {
+			case <-verified:
+				return
+			default:
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+	})
+
+	createPush(t, service, other.keys(), []map[string]any{
+		{"key": key, "type": "narinfo", "refs": []string{other.nars[0]}},
+		{"key": other.nars[0], "type": "nar", "refs": []string{}},
+	})
+
+	<-verified
+
+	if n := countRows(t, service, `SELECT count(*) FROM objects WHERE key = $1 AND deleted_at IS NULL`, key); n != 1 {
+		t.Errorf("narinfo %s was tombstoned though a push recorded a pending row for it meanwhile", key)
+	}
+}
+
+// A push starts to record its rows while a verifying push is about to send
+// the tombstoning statement. It waits until the tombstone is committed,
+// reads it, and is asked to upload the narinfo.
+func TestClaim_PushRecordingLaterWaits(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	lost, other, next := newBuild(1, 1, 1), newBuild(1, 2, 1), newBuild(1, 3, 1)
+	key := lost.keys()[0]
+
+	lost.commit(t, service)
+	putObject(t, service, key)
+
+	var (
+		fired  atomic.Bool
+		waited atomic.Bool
+		later  server.PendingClosureResponse
+	)
+
+	recorded := make(chan struct{})
+
+	beforeQuery(t, service, "MarkLostObjects", func() {
+		if fired.Swap(true) {
+			return
+		}
+
+		go func() {
+			defer close(recorded)
+
+			later = createPush(t, service, other.keys(), []map[string]any{
+				{"key": key, "type": "narinfo", "refs": []string{other.nars[0]}},
+				{"key": other.nars[0], "type": "nar", "refs": []string{}},
+			})
+		}()
+
+		// Until the later push waits for the lock, or has returned.
+		for countRows(t, service, advisoryLockWaiters) == 0 {
+			select {
+			case <-recorded:
+				return
+			default:
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+
+		waited.Store(true)
+	})
+
+	verifyingPush(t, service, next)
+
+	if !fired.Load() {
+		t.Fatal("the verifying push sent no tombstoning statement")
+	}
+
+	<-recorded
+
+	if !waited.Load() {
+		t.Errorf("a push recorded its rows between the lock and the tombstoning statement: it did not wait")
+	}
+
+	if _, pending := later.PendingObjects[key]; !pending {
+		t.Errorf("the push that recorded later is not asked for narinfo %s: %v", key, later.PendingObjects)
+	}
+}
+
+// A mark took its snapshot before a verifying push recorded, and reaches the
+// rows after that push tombstoned them. Its own time is older, so it leaves
+// the times the push wrote. The rows then count as marked once, and later
+// marks and the sweep take them.
+func TestClaim_MarkAfterTombstoneIsOneMark(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	ctx := t.Context()
+
+	lost, next := newBuild(1, 1, 1), newBuild(1, 2, 1)
+	key, nar := lost.keys()[0], lost.nars[0]
+	first := strings.Repeat("0", 32) + ".narinfo" // sorts before key and nar
+
+	// Live rows that no closure reaches. The narinfo file is in S3, the NAR is not.
+	_, err := service.Pool.Exec(ctx,
+		`INSERT INTO objects (key, refs) VALUES ($1, '{}'), ($2, $3), ($4, '{}')`, first, key, []string{nar}, nar)
+	ok(t, err)
+	putObject(t, service, key)
+
+	holder, err := service.Pool.Begin(ctx)
+	ok(t, err)
+
+	defer func() { _ = holder.Rollback(ctx) }()
+
+	_, err = holder.Exec(ctx, `SELECT 1 FROM objects WHERE key = $1 FOR UPDATE`, first)
+	ok(t, err)
+
+	marked := make(chan error, 1)
+
+	go func() {
+		_, markErr := pg.New(service.Pool).MarkStaleObjects(ctx)
+		marked <- markErr
+	}()
+
+	// The mark has its snapshot and waits for the first row in key order.
+	waitForLockWaiter(t, service)
+	verifyingPush(t, service, next)
+
+	if n := countRows(t, service,
+		`SELECT count(*) FROM objects WHERE key = any($1) AND deleted_at = first_deleted_at`, []string{key, nar}); n != 2 {
+		t.Fatalf("the verifying push tombstoned %d of the 2 rows", n)
+	}
+
+	ok(t, holder.Rollback(ctx))
+	ok(t, <-marked)
+
+	if n := countRows(t, service, `SELECT count(*) FROM objects WHERE deleted_at < first_deleted_at`); n != 0 {
+		t.Errorf("%d rows have deleted_at before first_deleted_at: no mark matches them and no sweep takes them", n)
+	}
+
+	collectGarbage(t, service)
+	collectGarbage(t, service)
+
+	if n := countRows(t, service, `SELECT count(*) FROM objects WHERE key = any($1)`, []string{first, key, nar}); n != 0 {
+		t.Errorf("%d of the 3 unreachable tombstones are left after two forced collections", n)
+	}
+}
+
+// A limit: the lost build itself is published again, with the same refs,
+// while a verifying push of another build is about to tombstone what it
+// found lost. The refs do not tell the rows apart, so the push tombstones
+// them, wins the narinfo, and deletes the narinfo file published meanwhile
+// before it uploads its own. Until it does, the cache misses the narinfo,
+// but no narinfo refers to a NAR S3 lost.
+func TestClaim_SameBuildPublishedAgainIsTaken(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	lost, other := newBuild(1, 1, 1), newBuild(1, 3, 1)
+	key := lost.keys()[0]
+
+	lost.commit(t, service)
+	putObject(t, service, key)
+
+	var fired atomic.Bool
+
+	beforeQuery(t, service, "AwaitRecordingPushes", func() {
+		if fired.Swap(true) {
+			return
+		}
+
+		resp := verifyingPush(t, service, lost)
+		if told := lost.sign(t, service, resp.ID); told[key] != lost.nars[0] {
+			t.Errorf("lost build was told to publish %s", told[key])
+		}
+
+		putObject(t, service, lost.nars[0])
+		putObject(t, service, key)
+		completePush(t, service, resp.ID)
+	})
+
+	resp := verifyingPush(t, service, other)
+	if !fired.Load() {
+		t.Fatal("the lost build was not published again while the other push checked S3")
+	}
+
+	if told := other.sign(t, service, resp.ID); told[key] != other.nars[0] {
+		t.Fatalf("other build was told to publish %s", told[key])
+	}
+
+	if _, err := service.MinioClient.StatObject(t.Context(), service.Bucket, key, minio.StatObjectOptions{}); minio.ToErrorResponse(err).Code != minio.NoSuchKey {
+		t.Errorf("narinfo published again was not deleted for the other build: %v", err)
+	}
+
+	completePush(t, service, resp.ID)
+
+	if n := countRows(t, service, `SELECT count(*) FROM objects WHERE key = $1 AND refs = $2 AND deleted_at IS NULL`, key, other.nars); n != 1 {
+		t.Errorf("narinfo %s does not refer to the other build's NAR alone", key)
 	}
 }
