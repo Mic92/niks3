@@ -53,6 +53,9 @@ presigned S3 URL instead of being streamed, so NAR bytes bypass niks3. Narinfos
 and other metadata stay proxied. Note that anyone holding such a URL can fetch
 that object until it expires, regardless of read-proxy authentication.
 
+A client certificate can also be limited to what one pin reaches, so that a host reads only its own system closure.
+See [Pin-scoped reads](https://github.com/Mic92/niks3/wiki/mTLS#pin-scoped-reads) in the wiki.
+
 ## Features
 
 ### Binary Cache Protocol Support
