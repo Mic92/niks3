@@ -239,7 +239,13 @@ func (s *Service) collectGarbageLocked(
 
 	task.setPhase(api.GCTaskPhaseCleanupOldClosures)
 
-	oldClosuresCount, err := deleteClosuresBefore(ctx, s.Pool, time.Now().UTC().Add(-age))
+	// Without pin rules nobody can read a previous target.
+	var grace time.Duration
+	if len(s.MTLSPinReadRules) > 0 {
+		grace = s.PinReadGrace
+	}
+
+	oldClosuresCount, err := deleteClosuresBefore(ctx, s.Pool, time.Now().UTC().Add(-age), grace)
 	if err != nil {
 		return fmt.Errorf("failed to cleanup old closures: %w", err)
 	}
