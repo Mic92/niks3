@@ -39,10 +39,15 @@ BEGIN
     ON CONFLICT (key)
     DO UPDATE SET
         -- A tombstoned object was uploaded again and gets the new references.
+        -- Of its old ones it keeps all but NARs, such as a build log.
         -- A live one keeps its own and gains the new ones. Its file was not
         -- uploaded again, so a narinfo keeps the one NAR it names.
         refs = CASE
-            WHEN objects.deleted_at IS NOT NULL THEN EXCLUDED.refs
+            WHEN objects.deleted_at IS NOT NULL THEN ARRAY(
+                SELECT DISTINCT r
+                FROM unnest(objects.refs || EXCLUDED.refs) AS r
+                WHERE r NOT LIKE 'nar/%' OR r = any(EXCLUDED.refs)
+            )
             ELSE ARRAY(
                 SELECT DISTINCT r
                 FROM unnest(objects.refs || EXCLUDED.refs) AS r

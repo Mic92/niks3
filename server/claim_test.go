@@ -390,3 +390,89 @@ func TestClaim_CollectedWithItsObjects(t *testing.T) {
 		t.Fatalf("%d claims left after their objects were collected", n)
 	}
 }
+
+// verifyingPush creates a push of bld that asks the server to check S3.
+func verifyingPush(t *testing.T, service *server.Service, bld build) server.PendingClosureResponse {
+	t.Helper()
+
+	objects := make([]map[string]any, 0, 2*len(bld.outputs))
+	for out, key := range bld.keys() {
+		objects = append(objects,
+			map[string]any{"key": key, "type": "narinfo", "refs": []string{bld.nars[out]}},
+			map[string]any{"key": bld.nars[out], "type": "nar", "refs": []string{}})
+	}
+
+	body, err := json.Marshal(map[string]any{"roots": bld.keys(), "verify_s3": true, "objects": objects})
+	ok(t, err)
+
+	rr := testRequest(t, &TestRequest{method: "POST", path: "/api/pushes", body: body, handler: service.CreatePushHandler})
+
+	var resp server.PendingClosureResponse
+
+	ok(t, json.Unmarshal(rr.Body.Bytes(), &resp))
+
+	return resp
+}
+
+// putObject puts a file under key into the bucket, as an upload would.
+func putObject(t *testing.T, service *server.Service, key string) {
+	t.Helper()
+
+	_, err := service.MinioClient.PutObject(t.Context(), service.Bucket, key,
+		bytes.NewReader([]byte("x")), 1, minio.PutObjectOptions{})
+	ok(t, err)
+}
+
+// A verifying push of another build replaces one whose NAR S3 lost.
+func TestClaim_LostBuildIsReplaced(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	lost, next := newBuild(1, 1, 1), newBuild(1, 2, 1)
+	key := lost.keys()[0]
+
+	completePush(t, service, lost.push(t, service))
+	putObject(t, service, key)
+
+	resp := verifyingPush(t, service, next)
+	if _, pending := resp.PendingObjects[key]; !pending {
+		t.Fatalf("narinfo %s is not to be uploaded again: %v", key, resp.PendingObjects)
+	}
+
+	if told := next.sign(t, service, resp.ID); told[key] != next.nars[0] {
+		t.Fatalf("next build was told to publish %s, but S3 lost that NAR", told[key])
+	}
+
+	completePush(t, service, resp.ID)
+
+	if n := countRows(t, service, `SELECT count(*) FROM objects WHERE key = $1 AND refs = $2`, key, next.nars); n != 1 {
+		t.Errorf("narinfo %s does not refer to the NAR it was uploaded with alone", key)
+	}
+}
+
+// A verifying push must not tombstone a row that another push will commit
+// without an upload.
+func TestClaim_RowHeldByAnotherPushIsLeft(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	lost, other := newBuild(1, 1, 1), newBuild(1, 2, 1)
+	key := lost.keys()[0]
+
+	completePush(t, service, lost.push(t, service))
+	putObject(t, service, key)
+
+	held := other.push(t, service)
+	putObject(t, service, other.nars[0])
+
+	verifyingPush(t, service, newBuild(1, 3, 1))
+	completePush(t, service, held)
+
+	if _, pending := verifyingPush(t, service, newBuild(1, 4, 1)).PendingObjects[key]; !pending {
+		t.Errorf("a later verifying push is not asked for narinfo %s, whose NAR S3 lost", key)
+	}
+}

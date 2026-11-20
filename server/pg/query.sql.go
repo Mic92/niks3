@@ -673,6 +673,42 @@ func (q *Queries) LockOldClosures(ctx context.Context, updatedAt pgtype.Timestam
 	return items, nil
 }
 
+const markLostObjects = `-- name: MarkLostObjects :exec
+WITH lost AS (
+    SELECT o.key
+    FROM objects AS o
+    INNER JOIN jsonb_to_recordset($1::jsonb) AS t (key varchar, refs varchar []) ON t.key = o.key
+    WHERE (t.refs IS NULL OR o.refs = t.refs)
+      AND o.deleted_at IS NULL
+      AND NOT EXISTS (
+          SELECT 1 FROM pending_objects AS po
+          WHERE po.key = o.key AND po.pending_closure_id <> $2::bigint
+      )
+    ORDER BY o.key COLLATE "C"
+    FOR NO KEY UPDATE OF o
+)
+
+UPDATE objects AS o
+SET
+    deleted_at = timezone('UTC', now()),
+    first_deleted_at = timezone('UTC', now())
+FROM lost
+WHERE o.key = lost.key
+`
+
+type MarkLostObjectsParams struct {
+	Objects []byte `json:"objects"`
+	PushID  int64  `json:"push_id"`
+}
+
+// Tombstones objects S3 lost. Skips a row whose refs differ from the given
+// ones, since it was uploaded again, and one another push has pending, since
+// that push may commit it without an upload. Byte order avoids deadlocks.
+func (q *Queries) MarkLostObjects(ctx context.Context, arg MarkLostObjectsParams) error {
+	_, err := q.db.Exec(ctx, markLostObjects, arg.Objects, arg.PushID)
+	return err
+}
+
 const markStaleObjects = `-- name: MarkStaleObjects :execrows
 WITH RECURSIVE ct AS (
     SELECT timezone('UTC', now()) AS now
@@ -715,7 +751,8 @@ stale_objects AS (
 )
 UPDATE objects
 SET
-    deleted_at = ct.now,
+    -- A verifying push may have tombstoned the row after this statement began.
+    deleted_at = GREATEST(ct.now, first_deleted_at),
     first_deleted_at = COALESCE(first_deleted_at, ct.now)
 FROM stale_objects, ct
 WHERE objects.key = stale_objects.key
@@ -819,11 +856,15 @@ SELECT
 FROM pending_objects AS po
 WHERE po.key = $1::varchar AND po.pending_closure_id = $2::bigint
 ON CONFLICT (key) DO UPDATE SET
-    refs = (
-        SELECT ARRAY(
-            SELECT DISTINCT unnest(objects.refs || excluded.refs)
+    -- A tombstoned object was uploaded again, as in commit_pending_closure.
+    refs = CASE
+        WHEN objects.deleted_at IS NOT NULL THEN ARRAY(
+            SELECT DISTINCT r
+            FROM unnest(objects.refs || excluded.refs) AS r
+            WHERE r NOT LIKE 'nar/%' OR r = any(excluded.refs)
         )
-    ),
+        ELSE ARRAY(SELECT DISTINCT unnest(objects.refs || excluded.refs))
+    END,
     size = coalesce(objects.size, excluded.size),
     deleted_at = NULL,
     first_deleted_at = NULL
