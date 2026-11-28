@@ -446,6 +446,42 @@ func TestClientReportsOnlyAskedPaths(t *testing.T) {
 	}
 }
 
+// Closures of the pending_closures route can share a realisation.
+func TestClientUploadsSharedRealisationOnce(t *testing.T) {
+	t.Parallel()
+
+	var puts atomic.Int32
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			_, _ = io.WriteString(w, `{"signatures":{}}`)
+		case http.MethodPut:
+			puts.Add(1)
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	c, err := client.NewTestClientForServer(ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	key := "build-trace-v2/x-a.drv/out.doi"
+	shared := map[string]*client.RealisationInfo{key: {DrvPath: "x-a.drv", OutputName: "out", OutPath: "y-a"}}
+	pending := map[string]client.PendingObject{key: {PresignedURL: ts.URL + "/doi"}}
+
+	err = c.SignAndUploadNarinfos(t.Context(), "pending_closures", nil,
+		map[string]map[string]*client.RealisationInfo{"1": shared, "2": shared}, pending, map[string]client.PathReport{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if n := puts.Load(); n != 1 {
+		t.Errorf("uploaded the realisation %d times, want once", n)
+	}
+}
+
 // A driver waits for one answer per line, also after a signal.
 func TestStreamPushAnswersEveryLineWhenCanceled(t *testing.T) {
 	t.Parallel()

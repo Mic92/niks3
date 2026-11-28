@@ -472,8 +472,17 @@ func (c *Client) SignAndUploadNarinfos(
 
 	g, gctx := errgroup.WithContext(ctx)
 
+	// Closures can share a realisation; pendingObjects has it once.
+	uploading := make(map[string]bool)
+
 	for _, realisations := range realisationsByClosureID {
 		for key, realisation := range realisations {
+			if uploading[key] {
+				continue
+			}
+
+			uploading[key] = true
+
 			g.Go(func() error {
 				return c.uploadRealisation(gctx, uploadTask{key: key, obj: pendingObjects[key]}, realisation, realisationSignatures[key])
 			})
