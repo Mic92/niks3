@@ -333,7 +333,8 @@ func QueryRealisations(ctx context.Context, pathInfos map[string]*PathInfo, nixE
 }
 
 // queryRealisationInfo queries installables. One missing realisation fails
-// the call, so it bisects on failure and skips single failures.
+// the call, so it bisects on failure, down to single outputs, and skips
+// those that fail.
 func queryRealisationInfo(ctx context.Context, installables []string, nixEnv []string) ([]RealisationInfo, error) {
 	args := append([]string{"--extra-experimental-features", "nix-command ca-derivations", "realisation", "info", "--json", "--"}, installables...)
 
@@ -350,6 +351,16 @@ func queryRealisationInfo(ctx context.Context, installables []string, nixEnv []s
 		return nil, fmt.Errorf("querying realisations: %w", ctx.Err())
 	}
 	if len(installables) == 1 {
+		// One output without a realisation fails <drv>^a,b as a whole.
+		if drv, spec, _ := strings.Cut(installables[0], "^"); strings.Contains(spec, ",") {
+			outputs := strings.Split(spec, ",")
+			for i, output := range outputs {
+				outputs[i] = drv + "^" + output
+			}
+
+			return queryRealisationInfo(ctx, outputs, nixEnv)
+		}
+
 		var stderr []byte
 		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 			stderr = exitErr.Stderr

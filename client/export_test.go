@@ -126,3 +126,6 @@ var FloatingInstallable = floatingInstallable //nolint:gochecknoglobals // test-
 
 // WithFixedOutputs re-exports withFixedOutputs for the external test package.
 var WithFixedOutputs = withFixedOutputs //nolint:gochecknoglobals // test-only re-export
+
+// QueryRealisationInfo re-exports queryRealisationInfo for the external test package.
+var QueryRealisationInfo = queryRealisationInfo //nolint:gochecknoglobals // test-only re-export

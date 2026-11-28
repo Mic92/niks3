@@ -260,3 +260,33 @@ func TestWithFixedOutputs(t *testing.T) {
 		}
 	}
 }
+
+// Nix fails a query for <drv>^dev,out as a whole when one output has no
+// realisation, e.g. after only "out" was substituted.
+// Not parallel: exec looks nix up in the PATH of the process.
+func TestQueryRealisationInfoKeepsAvailableOutputs(t *testing.T) {
+	bin := t.TempDir()
+	script := `#!/bin/sh
+for arg; do :; done
+case "$arg" in
+*dev*) echo "error: cannot operate on output 'dev' of the unbuilt derivation" >&2; exit 1 ;;
+esac
+echo '` + realisationJSONNix235 + `'
+`
+	if err := os.WriteFile(filepath.Join(bin, "nix"), []byte(script), 0o700); err != nil { //nolint:gosec // G306: a script must be executable
+		t.Fatal(err)
+	}
+
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	drv := "/nix/store/3ny5n3w5lva8f9saqkcjrdgpx5zvpgv7-ca-fixture.drv"
+
+	got, err := client.QueryRealisationInfo(t.Context(), []string{drv + "^dev,out"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(got) != 1 || got[0].OutputName != "out" {
+		t.Errorf("realisations = %+v, want the one of out", got)
+	}
+}
