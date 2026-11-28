@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -116,18 +117,9 @@ func runSend() error {
 		os.Exit(0)
 	}
 
-	outPaths := os.Getenv("OUT_PATHS")
-
-	paths := strings.Fields(outPaths)
+	paths := queueEntries(os.Getenv("OUT_PATHS"), os.Getenv("DRV_PATH"))
 	if len(paths) == 0 {
 		return nil
-	}
-
-	// The derivation, so that its realisations are pushed even when its
-	// outputs are cached already: a CA output another derivation built
-	// first records that one as deriver.
-	if drv := os.Getenv("DRV_PATH"); strings.HasSuffix(drv, ".drv") {
-		paths = append(paths, drv+"^*")
 	}
 
 	// Always exit 0: log errors to stderr but never return an error.
@@ -305,4 +297,24 @@ func runServe() error {
 	slog.Info("niks3-hook serve stopped")
 
 	return nil
+}
+
+// queueEntries returns what a build queues: its outputs and the derivation,
+// so that its realisations are pushed even when its outputs are cached
+// already: a CA output another derivation built first records that one as
+// deriver.
+//
+// The derivation comes first: its queue root does not keep the outputs
+// alive, so it must not be left in the queue behind them.
+func queueEntries(outPaths, drv string) []string {
+	paths := strings.Fields(outPaths)
+	if len(paths) == 0 {
+		return nil
+	}
+
+	if strings.HasSuffix(drv, ".drv") {
+		paths = slices.Insert(paths, 0, drv+"^*")
+	}
+
+	return paths
 }
