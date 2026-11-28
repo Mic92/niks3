@@ -5,10 +5,32 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"slices"
+	"strings"
 	"time"
 )
 
 const sendTimeout = 5 * time.Second
+
+// QueueEntries returns what a build queues: its outputs and the derivation,
+// so that its realisations are pushed even when its outputs are cached
+// already: a CA output another derivation built first records that one as
+// deriver.
+//
+// The derivation comes first: its queue root does not keep the outputs
+// alive, so it must not be left in the queue behind them.
+func QueueEntries(outPaths, drv string) []string {
+	paths := strings.Fields(outPaths)
+	if len(paths) == 0 {
+		return nil
+	}
+
+	if strings.HasSuffix(drv, ".drv") {
+		paths = slices.Insert(paths, 0, drv+"^*")
+	}
+
+	return paths
+}
 
 // SendPaths connects to the unix stream socket at socketPath, sends the given
 // store paths as a JSON request, reads the JSON acknowledgement, and returns

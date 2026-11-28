@@ -436,13 +436,50 @@ func TestClientReportsOnlyAskedPaths(t *testing.T) {
 	}
 	reports := map[string]client.PathReport{"/nix/store/a": {}}
 
-	err = c.SignAndUploadNarinfos(t.Context(), "pushes", map[string]map[string]client.NarinfoMetadata{"1": narinfos}, pending, reports)
+	err = c.SignAndUploadNarinfos(t.Context(), "pushes", map[string]map[string]client.NarinfoMetadata{"1": narinfos}, nil, pending, reports)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	if len(reports) != 1 || !slices.Equal(reports["/nix/store/a"].Signatures, []string{"k:a"}) {
 		t.Errorf("reports: %v", reports)
+	}
+}
+
+// Closures of the pending_closures route can share a realisation.
+func TestClientUploadsSharedRealisationOnce(t *testing.T) {
+	t.Parallel()
+
+	var puts atomic.Int32
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			_, _ = io.WriteString(w, `{"signatures":{}}`)
+		case http.MethodPut:
+			puts.Add(1)
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	c, err := client.NewTestClientForServer(ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	key := "build-trace-v2/x-a.drv/out.doi"
+	shared := map[string]*client.RealisationInfo{key: {DrvPath: "x-a.drv", OutputName: "out", OutPath: "y-a"}}
+	pending := map[string]client.PendingObject{key: {PresignedURL: ts.URL + "/doi"}}
+
+	err = c.SignAndUploadNarinfos(t.Context(), "pending_closures",
+		map[string]map[string]client.NarinfoMetadata{"1": nil, "2": nil},
+		map[string]map[string]*client.RealisationInfo{"1": shared, "2": shared}, pending, map[string]client.PathReport{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if n := puts.Load(); n != 1 {
+		t.Errorf("uploaded the realisation %d times, want once", n)
 	}
 }
 

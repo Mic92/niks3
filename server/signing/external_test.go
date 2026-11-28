@@ -92,7 +92,7 @@ func TestExternalSigner(t *testing.T) {
 	want := map[string]string{"first.narinfo": externalSignature, "second.narinfo": externalSignature2}
 	// The same process serves consecutive requests.
 	for range 2 {
-		signatures, err := signer.Sign(t.Context(), infos)
+		signatures, err := signing.SignNarInfos(t.Context(), signer, infos)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -134,7 +134,7 @@ func TestExternalSigner(t *testing.T) {
 	}
 
 	infos["first.narinfo"].NarSize++
-	if signatures, err := signer.Sign(t.Context(), infos); err == nil || len(signatures) != 0 {
+	if signatures, err := signing.SignNarInfos(t.Context(), signer, infos); err == nil || len(signatures) != 0 {
 		t.Fatalf("modified narinfo: got %v, %v; want no signatures and an error", signatures, err)
 	}
 }
@@ -150,7 +150,7 @@ func TestExternalSignerWrongPublicKey(t *testing.T) {
 	}
 	t.Cleanup(signer.Close)
 
-	if signatures, err := signer.Sign(t.Context(), testInfos()); err == nil || len(signatures) != 0 {
+	if signatures, err := signing.SignNarInfos(t.Context(), signer, testInfos()); err == nil || len(signatures) != 0 {
 		t.Fatalf("got %v, %v; want no signatures and an error", signatures, err)
 	}
 }
@@ -182,7 +182,7 @@ func TestExternalSignerErrors(t *testing.T) {
 
 			signer, _ := newTestSigner(t, body)
 			infos := map[string]*signing.NarInfo{"first.narinfo": testInfos()["first.narinfo"]}
-			if _, err := signer.Sign(t.Context(), infos); err == nil {
+			if _, err := signing.SignNarInfos(t.Context(), signer, infos); err == nil {
 				t.Fatal("expected signing to fail")
 			}
 		})
@@ -204,11 +204,11 @@ printf '{"id":%s,"signatures":{"first.narinfo":"`+externalSignature+`"}}\n' "$id
 `)
 	infos := map[string]*signing.NarInfo{"first.narinfo": testInfos()["first.narinfo"]}
 
-	if _, err := signer.Sign(t.Context(), infos); err != nil {
+	if _, err := signing.SignNarInfos(t.Context(), signer, infos); err != nil {
 		t.Fatal(err)
 	}
 	// The second request hits the dying process, which is replaced transparently.
-	if _, err := signer.Sign(t.Context(), infos); err != nil {
+	if _, err := signing.SignNarInfos(t.Context(), signer, infos); err != nil {
 		t.Fatalf("expected restart to recover: %v", err)
 	}
 	if n := starts(t, program); n != 2 {
@@ -223,7 +223,7 @@ func TestExternalSignerProgramErrorKeepsProcess(t *testing.T) {
 	infos := map[string]*signing.NarInfo{"first.narinfo": testInfos()["first.narinfo"]}
 
 	for range 2 {
-		if _, err := signer.Sign(t.Context(), infos); err == nil || !strings.Contains(err.Error(), "nope") {
+		if _, err := signing.SignNarInfos(t.Context(), signer, infos); err == nil || !strings.Contains(err.Error(), "nope") {
 			t.Fatalf("got %v, want program error", err)
 		}
 	}
@@ -237,11 +237,11 @@ func TestExternalSignerClose(t *testing.T) {
 
 	signer, _ := newTestSigner(t, loopProgram(`printf '{"id":%s,"signatures":{"first.narinfo":"`+externalSignature+`"}}\n' "$id"`))
 	infos := map[string]*signing.NarInfo{"first.narinfo": testInfos()["first.narinfo"]}
-	if _, err := signer.Sign(t.Context(), infos); err != nil {
+	if _, err := signing.SignNarInfos(t.Context(), signer, infos); err != nil {
 		t.Fatal(err)
 	}
 	signer.Close()
-	if _, err := signer.Sign(t.Context(), infos); err == nil {
+	if _, err := signing.SignNarInfos(t.Context(), signer, infos); err == nil {
 		t.Fatal("expected Sign after Close to fail")
 	}
 }
@@ -274,7 +274,7 @@ wait "$child"
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := signer.Sign(ctx, map[string]*signing.NarInfo{"first.narinfo": testInfos()["first.narinfo"]})
+		_, err := signing.SignNarInfos(ctx, signer, map[string]*signing.NarInfo{"first.narinfo": testInfos()["first.narinfo"]})
 		done <- err
 	}()
 

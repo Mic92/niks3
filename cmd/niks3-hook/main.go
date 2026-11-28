@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -116,9 +115,7 @@ func runSend() error {
 		os.Exit(0)
 	}
 
-	outPaths := os.Getenv("OUT_PATHS")
-
-	paths := strings.Fields(outPaths)
+	paths := hook.QueueEntries(os.Getenv("OUT_PATHS"), os.Getenv("DRV_PATH"))
 	if len(paths) == 0 {
 		return nil
 	}
@@ -194,10 +191,8 @@ func runServe() error {
 
 	// QueueFunc: enqueue paths in SQLite and notify worker + idle timer.
 	queueFunc := func(paths []string) error {
-		if err := queue.Enqueue(paths); err != nil {
-			return fmt.Errorf("enqueueing paths: %w", err)
-		}
-		// Non-blocking sends to wake both consumers.
+		err := queue.Enqueue(paths)
+		// Wake both consumers, also after a partial error.
 		select {
 		case workerNotify <- struct{}{}:
 		default:
@@ -206,6 +201,10 @@ func runServe() error {
 		select {
 		case idleNotify <- struct{}{}:
 		default:
+		}
+
+		if err != nil {
+			return fmt.Errorf("enqueueing paths: %w", err)
 		}
 
 		return nil
