@@ -3,9 +3,6 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable-small";
-
-    treefmt-nix.url = "github:numtide/treefmt-nix";
-    treefmt-nix.inputs.nixpkgs.follows = "nixpkgs";
   };
 
   outputs =
@@ -40,12 +37,7 @@
           inherit pkgs;
           selfPackages = inputs.self.packages.${system};
           selfDevShells = inputs.self.devShells.${system} or { };
-          treefmtCheck =
-            (import ./nix/formatter {
-              inherit pkgs;
-              inherit (inputs) treefmt-nix;
-            }).check
-              inputs.self;
+          treefmtCheck = (import ./nix/formatter { inherit pkgs; }).check inputs.self;
         }
       );
 
@@ -57,12 +49,6 @@
         }
       );
 
-      formatter = forAllSystems (
-        _: pkgs:
-        (import ./nix/formatter {
-          inherit pkgs;
-          inherit (inputs) treefmt-nix;
-        }).wrapper
-      );
+      formatter = forAllSystems (_: pkgs: (import ./nix/formatter { inherit pkgs; }).wrapper);
     };
 }

@@ -1,35 +1,90 @@
 {
   pkgs,
-  treefmt-nix,
 }:
 let
-  treefmtEval = treefmt-nix.lib.evalModule pkgs {
-    projectRootFile = ".git/config";
-    settings.global.excludes = [ ".envrc" ];
-    programs.nixfmt.enable = true;
-    programs.deadnix.enable = true;
-    programs.gofumpt.enable = true;
-    programs.yamlfmt.enable = true;
-    # Helm templates are Go templates, not valid YAML.
-    settings.formatter.yamlfmt.excludes = [ "deploy/helm/*/templates/*" ];
-    programs.mdformat.enable = true;
-    programs.sqlfluff.enable = true;
-    programs.sqlfluff.dialect = "postgres";
-    programs.sqlfluff.excludes = [ "server/pg/query.sql" ];
-    # treefmt-nix passes --processes 0. The multiprocessing pool hangs in
-    # the macOS sandbox after the workers exit, and six files need no pool.
-    settings.formatter.sqlfluff.options = pkgs.lib.mkForce [
-      "format"
-      "--disable-progress-bar"
-      "--processes"
-      "1"
-      "--dialect=postgres"
+  wrapper = pkgs.treefmt.withConfig {
+    runtimeInputs = [
+      pkgs.nixfmt
+      pkgs.deadnix
+      pkgs.gofumpt
+      pkgs.yamlfmt
+      pkgs.mdformat
+      pkgs.sqlfluff
     ];
-    programs.rustfmt.enable = true;
-    programs.rustfmt.edition = "2021";
+    settings = {
+      excludes = [
+        ".envrc"
+        "*.lock"
+        "go.mod"
+        "go.sum"
+        ".gitignore"
+        "LICENSE"
+      ];
+      formatter = {
+        nixfmt = {
+          command = "nixfmt";
+          includes = [ "*.nix" ];
+        };
+        deadnix = {
+          command = "deadnix";
+          options = [ "--edit" ];
+          includes = [ "*.nix" ];
+        };
+        gofumpt = {
+          command = "gofumpt";
+          options = [ "-w" ];
+          includes = [ "*.go" ];
+        };
+        yamlfmt = {
+          command = "yamlfmt";
+          includes = [
+            "*.yaml"
+            "*.yml"
+          ];
+          # Helm templates are Go templates, not valid YAML.
+          excludes = [ "deploy/helm/*/templates/*" ];
+        };
+        mdformat = {
+          command = "mdformat";
+          includes = [ "*.md" ];
+        };
+        sqlfluff = {
+          command = "sqlfluff";
+          options = [
+            "format"
+            "--disable-progress-bar"
+            # The multiprocessing pool hangs in the macOS sandbox after the
+            # workers exit.
+            "--processes"
+            "1"
+            "--dialect=postgres"
+          ];
+          includes = [ "*.sql" ];
+          excludes = [ "server/pg/query.sql" ];
+        };
+      };
+    };
   };
 in
 {
-  wrapper = treefmtEval.config.build.wrapper;
-  check = treefmtEval.config.build.check;
+  inherit wrapper;
+  check =
+    src:
+    pkgs.runCommand "treefmt-check"
+      {
+        nativeBuildInputs = [
+          wrapper
+          pkgs.git
+        ];
+      }
+      ''
+        cp -r ${src} src
+        chmod -R +w src
+        cd src
+        # treefmt lists the files to format through git
+        git init --quiet
+        git add .
+        treefmt --ci
+        touch $out
+      '';
 }
