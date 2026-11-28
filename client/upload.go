@@ -402,6 +402,7 @@ type PathReport struct {
 
 // SignAndUploadNarinfos signs narinfos and realisations on the server and
 // uploads them to S3 in parallel. It reports on the store paths in reports.
+// Each closure of realisationsByClosureID is in narinfosByClosureID too.
 func (c *Client) SignAndUploadNarinfos(
 	ctx context.Context,
 	route string,
@@ -412,34 +413,27 @@ func (c *Client) SignAndUploadNarinfos(
 ) error {
 	var toUpload []narinfoTask
 
+	// Closures can share a realisation; it is uploaded once.
+	realisations := make(map[string]*RealisationInfo)
 	realisationSignatures := make(map[string][]string)
 
-	closureIDs := make(map[string]bool, len(narinfosByClosureID))
-	for id := range narinfosByClosureID {
-		closureIDs[id] = true
-	}
+	for closureID, narinfos := range narinfosByClosureID {
+		metadata := make(map[string]RealisationMetadata, len(realisationsByClosureID[closureID]))
+		for key, r := range realisationsByClosureID[closureID] {
+			metadata[key] = r.metadata()
+			realisations[key] = r
+		}
 
-	for id := range realisationsByClosureID {
-		closureIDs[id] = true
-	}
-
-	for closureID := range closureIDs {
-		narinfos := narinfosByClosureID[closureID]
-		if len(narinfos) == 0 && len(realisationsByClosureID[closureID]) == 0 {
+		if len(narinfos) == 0 && len(metadata) == 0 {
 			continue
 		}
 
-		realisations := make(map[string]RealisationMetadata, len(realisationsByClosureID[closureID]))
-		for key, r := range realisationsByClosureID[closureID] {
-			realisations[key] = r.metadata()
-		}
-
-		signed, err := c.SignPendingClosure(ctx, route, closureID, narinfos, realisations)
+		signed, err := c.SignPendingClosure(ctx, route, closureID, narinfos, metadata)
 		if err != nil {
 			return fmt.Errorf("signing narinfos for closure %s: %w", closureID, err)
 		}
 
-		for key := range realisations {
+		for key := range metadata {
 			realisationSignatures[key] = signed.Signatures[key]
 		}
 
@@ -472,21 +466,10 @@ func (c *Client) SignAndUploadNarinfos(
 
 	g, gctx := errgroup.WithContext(ctx)
 
-	// Closures can share a realisation; pendingObjects has it once.
-	uploading := make(map[string]bool)
-
-	for _, realisations := range realisationsByClosureID {
-		for key, realisation := range realisations {
-			if uploading[key] {
-				continue
-			}
-
-			uploading[key] = true
-
-			g.Go(func() error {
-				return c.uploadRealisation(gctx, uploadTask{key: key, obj: pendingObjects[key]}, realisation, realisationSignatures[key])
-			})
-		}
+	for key, realisation := range realisations {
+		g.Go(func() error {
+			return c.uploadRealisation(gctx, uploadTask{key: key, obj: pendingObjects[key]}, realisation, realisationSignatures[key])
+		})
 	}
 
 	g.Go(func() error {

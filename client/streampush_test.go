@@ -471,7 +471,8 @@ func TestClientUploadsSharedRealisationOnce(t *testing.T) {
 	shared := map[string]*client.RealisationInfo{key: {DrvPath: "x-a.drv", OutputName: "out", OutPath: "y-a"}}
 	pending := map[string]client.PendingObject{key: {PresignedURL: ts.URL + "/doi"}}
 
-	err = c.SignAndUploadNarinfos(t.Context(), "pending_closures", nil,
+	err = c.SignAndUploadNarinfos(t.Context(), "pending_closures",
+		map[string]map[string]client.NarinfoMetadata{"1": nil, "2": nil},
 		map[string]map[string]*client.RealisationInfo{"1": shared, "2": shared}, pending, map[string]client.PathReport{})
 	if err != nil {
 		t.Fatal(err)
