@@ -195,39 +195,37 @@ func realisationInstallable(path, deriver string) string {
 	return deriver + "^" + output
 }
 
-// isFloatingOutput reports whether output has no fixed path in the drv,
-// i.e. ("name","",...) in its ATerm. Nix < 2.35 aborts when asked for
-// fixed outputs. Unreadable drvs count as floating.
-func isFloatingOutput(deriver, output string) bool {
-	content, err := os.ReadFile(deriver)
-	if err != nil {
-		return true
-	}
-	outputs, _, _ := bytes.Cut(content, []byte("],"))
+// drvOutputRe matches an output in a derivation's ATerm:
+// ("name","path","hashAlgo","hash").
+var drvOutputRe = regexp.MustCompile(`\("([^"]+)","([^"]*)","([^"]*)","([^"]*)"\)`)
 
-	return bytes.Contains(outputs, []byte(`("`+output+`","",`))
+// drvOutput is an output of a derivation. Input-addressed and fixed
+// outputs have a path; a floating CA output has none, but a hash algorithm.
+type drvOutput struct {
+	name, path string
+	floating   bool
 }
 
-// floatingOutputRe matches a floating CA output in a derivation's ATerm:
-// ("name","","hashAlgo","").
-var floatingOutputRe = regexp.MustCompile(`\("([^"]+)","","[^"]+",""\)`)
-
-// floatingOutputs returns the floating CA outputs of the derivation drv and
-// whether drv could be read.
-func floatingOutputs(drv string) ([]string, bool) {
+// drvOutputs returns the outputs of the derivation drv and whether drv
+// could be read.
+func drvOutputs(drv string) ([]drvOutput, bool) {
 	content, err := os.ReadFile(drv)
 	if err != nil {
 		return nil, false
 	}
 
-	outputs, _, _ := bytes.Cut(content, []byte("],"))
+	list, _, _ := bytes.Cut(content, []byte("],"))
 
-	var names []string
-	for _, m := range floatingOutputRe.FindAllSubmatch(outputs, -1) {
-		names = append(names, string(m[1]))
+	var outputs []drvOutput
+	for _, m := range drvOutputRe.FindAllSubmatch(list, -1) {
+		outputs = append(outputs, drvOutput{
+			name:     string(m[1]),
+			path:     string(m[2]),
+			floating: len(m[2]) == 0 && len(m[3]) > 0 && len(m[4]) == 0,
+		})
 	}
 
-	return names, true
+	return outputs, true
 }
 
 // floatingInstallable narrows <drv>^<outputs> to the floating CA outputs
@@ -237,14 +235,18 @@ func floatingOutputs(drv string) ([]string, bool) {
 func floatingInstallable(installable string) string {
 	drv, spec, _ := strings.Cut(installable, "^")
 
-	floating, readable := floatingOutputs(drv)
+	outputs, readable := drvOutputs(drv)
 	if !readable {
 		return installable
 	}
 
-	if spec != "*" {
-		wanted := strings.Split(spec, ",")
-		floating = slices.DeleteFunc(floating, func(o string) bool { return !slices.Contains(wanted, o) })
+	wanted := strings.Split(spec, ",")
+
+	var floating []string
+	for _, o := range outputs {
+		if o.floating && (spec == "*" || slices.Contains(wanted, o.name)) {
+			floating = append(floating, o.name)
+		}
 	}
 
 	if len(floating) == 0 {
@@ -254,10 +256,6 @@ func floatingInstallable(installable string) string {
 	return drv + "^" + strings.Join(floating, ",")
 }
 
-// fixedOutputRe matches an output with a path in a derivation's ATerm,
-// input-addressed or fixed-output: ("name","/nix/store/...",...).
-var fixedOutputRe = regexp.MustCompile(`\("([^"]+)","(/[^"]+)",`)
-
 // withFixedOutputs adds to paths the outputs named by <drv>^<outputs> that
 // the derivations fix, input-addressed or fixed-output. They have no
 // realisation, so pushing the derivation means pushing them, as nix copy
@@ -266,29 +264,22 @@ var fixedOutputRe = regexp.MustCompile(`\("([^"]+)","(/[^"]+)",`)
 func withFixedOutputs(paths, installables []string) []string {
 	for _, installable := range installables {
 		drv, spec, _ := strings.Cut(installable, "^")
-
-		content, err := os.ReadFile(drv)
-		if err != nil {
-			continue
-		}
-
-		outputs, _, _ := bytes.Cut(content, []byte("],"))
 		wanted := strings.Split(spec, ",")
 
-		for _, m := range fixedOutputRe.FindAllSubmatch(outputs, -1) {
-			name, path := string(m[1]), string(m[2])
-			if spec != "*" && !slices.Contains(wanted, name) {
+		outputs, _ := drvOutputs(drv)
+		for _, o := range outputs {
+			if o.path == "" || (spec != "*" && !slices.Contains(wanted, o.name)) {
 				continue
 			}
 
-			if _, err := os.Lstat(path); err != nil { //nolint:gosec // G703: an output path of a .drv the caller named
-				slog.Warn("Not pushing output: it is not in the store", "output", installable, "path", path)
+			if _, err := os.Lstat(o.path); err != nil {
+				slog.Warn("Not pushing output: it is not in the store", "output", installable, "path", o.path)
 
 				continue
 			}
 
-			if !slices.Contains(paths, path) {
-				paths = append(paths, path)
+			if !slices.Contains(paths, o.path) {
+				paths = append(paths, o.path)
 			}
 		}
 	}
@@ -304,29 +295,36 @@ func QueryRealisations(ctx context.Context, pathInfos map[string]*PathInfo, nixE
 		if info.CA == nil || info.CA.String() == "" || info.Deriver == nil || *info.Deriver == "" {
 			continue
 		}
-		installable := realisationInstallable(info.Path, *info.Deriver)
-		if installable == "" {
-			continue
-		}
-		drv, output, _ := strings.Cut(installable, "^")
-		if isFloatingOutput(drv, output) {
+		if installable := realisationInstallable(info.Path, *info.Deriver); installable != "" && floatingInstallable(installable) != "" {
 			installables = append(installables, installable)
 		}
 	}
 	slices.Sort(installables)
 
-	result := make(map[string]*RealisationInfo)
+	realisations, err := queryRealisationChunks(ctx, installables, nixEnv)
+	if err != nil {
+		return nil, err
+	}
 
-	// Stay below ARG_MAX.
+	result := make(map[string]*RealisationInfo, len(realisations))
+	for i := range realisations {
+		result[realisations[i].Key()] = &realisations[i]
+	}
+
+	return result, nil
+}
+
+// queryRealisationChunks queries installables in chunks below ARG_MAX.
+func queryRealisationChunks(ctx context.Context, installables []string, nixEnv []string) ([]RealisationInfo, error) {
 	const maxPerChunk = 1000
+
+	var result []RealisationInfo
 	for chunk := range slices.Chunk(installables, maxPerChunk) {
 		realisations, err := queryRealisationInfo(ctx, chunk, nixEnv)
 		if err != nil {
 			return nil, err
 		}
-		for i := range realisations {
-			result[realisations[i].Key()] = &realisations[i]
-		}
+		result = append(result, realisations...)
 	}
 
 	return result, nil
@@ -461,37 +459,33 @@ func (c *Client) namedRealisations(ctx context.Context, installables []string) (
 		}
 	}
 
+	found, err := queryRealisationChunks(ctx, floating, c.NixEnv)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	realisations := make(map[string]*RealisationInfo)
 
 	var outPaths []string
 
-	// Stay below ARG_MAX.
-	const maxPerChunk = 1000
-	for chunk := range slices.Chunk(floating, maxPerChunk) {
-		found, err := queryRealisationInfo(ctx, chunk, c.NixEnv)
-		if err != nil {
-			return nil, nil, err
+	for i := range found {
+		r := &found[i]
+		if r.ID == "" && !named[r.DrvPath] {
+			continue
 		}
 
-		for i := range found {
-			r := &found[i]
-			if r.ID == "" && !named[r.DrvPath] {
-				continue
-			}
+		outPath := filepath.Join(storeDir, r.OutPath)
+		if _, err := os.Lstat(outPath); err != nil {
+			slog.Warn("Not pushing realisation: its output is not in the store", "key", r.Key(), "output", outPath)
 
-			outPath := filepath.Join(storeDir, r.OutPath)
-			if _, err := os.Lstat(outPath); err != nil {
-				slog.Warn("Not pushing realisation: its output is not in the store", "key", r.Key(), "output", outPath)
-
-				continue
-			}
-
-			if _, dup := realisations[r.Key()]; !dup {
-				outPaths = append(outPaths, outPath)
-			}
-
-			realisations[r.Key()] = r
+			continue
 		}
+
+		if _, dup := realisations[r.Key()]; !dup {
+			outPaths = append(outPaths, outPath)
+		}
+
+		realisations[r.Key()] = r
 	}
 
 	return realisations, outPaths, nil
