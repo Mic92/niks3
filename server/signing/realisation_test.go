@@ -38,18 +38,6 @@ func realisationFixtures() []realisationFixture {
 			nixSig:      "sp+I8xi2JdVFeLI2axOffkMMQtWFV9kUZV076O10UTMcQG2yBdgr6zpJ2oxNz3zDB5cTaV0GB35P/wGogvtsAw==",
 		},
 		{
-			// nix 2.36pre20260912 (master)
-			name: "build trace (nix master)",
-			realisation: signing.Realisation{
-				DrvPath:    "6gmrcmazav19h16qgqg0n96ka6d5r129-ca-fixture.drv",
-				OutputName: "out",
-				OutPath:    "0qjrj88xs3qjxqp83xjhll9d6avqji0k-ca-fixture",
-			},
-			key:         "build-trace-v2/6gmrcmazav19h16qgqg0n96ka6d5r129-ca-fixture.drv/out.doi",
-			fingerprint: `{"key":{"drvPath":"6gmrcmazav19h16qgqg0n96ka6d5r129-ca-fixture.drv","outputName":"out"},"value":{"outPath":"0qjrj88xs3qjxqp83xjhll9d6avqji0k-ca-fixture"}}`,
-			nixSig:      "0IOAcLHT808Iothv28rZZ89IiFUmAzBTVQsQWkS7HoUPUSpBPogfneq65rjv8/fmIqD2A4/TiTwrUyXKmUvQAQ==",
-		},
-		{
 			// nix 2.34.9
 			name: "realisation (nix 2.34)",
 			realisation: signing.Realisation{

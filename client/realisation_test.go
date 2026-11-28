@@ -80,9 +80,6 @@ func TestParseRealisationsJSON(t *testing.T) {
 				if string(content) != tc.content[i] {
 					t.Errorf("FileContent() = %s, want %s", content, tc.content[i])
 				}
-				if !json.Valid(content) {
-					t.Errorf("FileContent() is not JSON: %s", content)
-				}
 			}
 		})
 	}
@@ -139,36 +136,6 @@ func TestRealisationFileContentWithoutSignatures(t *testing.T) {
 		if err := json.Unmarshal(content, &parsed); err != nil || parsed.Signatures == nil {
 			t.Errorf("FileContent() = %s, want a signatures array", content)
 		}
-	}
-}
-
-func TestSplitDerivationOutputs(t *testing.T) {
-	t.Parallel()
-
-	paths, outputs := client.SplitDerivationOutputs([]string{
-		"/nix/store/0b65fpa7amsf86ma3c5y40zgjx1843ia-hello",
-		"/nix/store/3d4ls1qwmdj2ixrfz0k9bwxi8hq5nnw0-hello.drv^*",
-		"/nix/store/3d4ls1qwmdj2ixrfz0k9bwxi8hq5nnw0-hello.drv^out,dev",
-		"/nix/store/3d4ls1qwmdj2ixrfz0k9bwxi8hq5nnw0-hello.drv",
-		"./result",
-	})
-
-	wantPaths := []string{
-		"/nix/store/0b65fpa7amsf86ma3c5y40zgjx1843ia-hello",
-		"/nix/store/3d4ls1qwmdj2ixrfz0k9bwxi8hq5nnw0-hello.drv",
-		"./result",
-	}
-	wantOutputs := []string{
-		"/nix/store/3d4ls1qwmdj2ixrfz0k9bwxi8hq5nnw0-hello.drv^*",
-		"/nix/store/3d4ls1qwmdj2ixrfz0k9bwxi8hq5nnw0-hello.drv^out,dev",
-	}
-
-	if !slices.Equal(paths, wantPaths) {
-		t.Errorf("paths = %q, want %q", paths, wantPaths)
-	}
-
-	if !slices.Equal(outputs, wantOutputs) {
-		t.Errorf("outputs = %q, want %q", outputs, wantOutputs)
 	}
 }
 

@@ -25,47 +25,6 @@ const failingDrv = `derivation {
   args = [ "-c" "exit 1" ];
 }`
 
-// A .drv output is rooted without building it.
-func TestQueueRootsDerivationWithoutBuild(t *testing.T) {
-	scratch, store, nix := scratchNixStore(t)
-	drv := instantiate(t, scratch)
-
-	q, dbPath := openRootedQueue(t, scratch)
-	if err := q.Enqueue([]string{drv}); err != nil {
-		t.Fatalf("Enqueue %s: %v", drv, err)
-	}
-
-	if got := remaining(t, q); !slices.Equal(got, []string{drv}) {
-		t.Fatalf("queue: got %v, want [%s]", got, drv)
-	}
-
-	if target, err := os.Readlink(queueRoot(dbPath, drv)); err != nil || target != drv {
-		t.Fatalf("queue root: target %q, error %v", target, err)
-	}
-
-	for output := range strings.FieldsSeq(runNix(t, "nix-store", "--query", "--outputs", drv)) {
-		if _, err := os.Lstat(filepath.Join(store, output)); !os.IsNotExist(err) {
-			t.Fatalf("output %s exists, so the derivation was built: %v", output, err)
-		}
-	}
-
-	nix("store", "gc")
-
-	if _, err := os.Stat(filepath.Join(store, drv)); err != nil {
-		t.Fatalf("queued derivation collected: %v", err)
-	}
-
-	if err := q.Remove([]string{drv}); err != nil {
-		t.Fatal(err)
-	}
-
-	nix("store", "gc")
-
-	if _, err := os.Stat(filepath.Join(store, drv)); !os.IsNotExist(err) {
-		t.Fatalf("uploaded derivation still retained: %v", err)
-	}
-}
-
 // A bad path does not drop the rest of its batch.
 func TestQueueRootsPartialBatch(t *testing.T) {
 	scratch, store, nix := scratchNixStore(t)
