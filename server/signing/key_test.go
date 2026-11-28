@@ -95,7 +95,7 @@ func TestSign(t *testing.T) {
 		NarHash:   "sha256:1mkvday29m2qxg1fnbv8xh9s6151bh8a2xzhh0k86j7lqhyfwibh",
 		NarSize:   100,
 	}
-	signatures, err := key.Sign(t.Context(), map[string]*signing.NarInfo{"test.narinfo": info})
+	signatures, err := signing.SignNarInfos(t.Context(), key, map[string]*signing.NarInfo{"test.narinfo": info})
 	if err != nil {
 		t.Fatalf("Sign failed: %v", err)
 	}
@@ -115,7 +115,7 @@ func TestSign(t *testing.T) {
 	}
 
 	// Verify the signature is deterministic
-	signatures2, err := key.Sign(t.Context(), map[string]*signing.NarInfo{"test.narinfo": info})
+	signatures2, err := signing.SignNarInfos(t.Context(), key, map[string]*signing.NarInfo{"test.narinfo": info})
 	if err != nil {
 		t.Fatalf("Sign (second call) failed: %v", err)
 	}
@@ -217,7 +217,14 @@ func TestSignErrors(t *testing.T) {
 		{name: "nil key"},
 		{name: "nil narinfo", key: key},
 		{name: "invalid narinfo", key: key, info: &signing.NarInfo{}},
-		{name: "canceled", key: key, canceled: true},
+		{
+			name: "canceled", key: key, canceled: true,
+			info: &signing.NarInfo{
+				StorePath: "/nix/store/test",
+				NarHash:   "sha256:1mkvday29m2qxg1fnbv8xh9s6151bh8a2xzhh0k86j7lqhyfwibh",
+				NarSize:   100,
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -229,7 +236,7 @@ func TestSignErrors(t *testing.T) {
 				cancel()
 			}
 
-			signatures, err := tc.key.Sign(ctx, map[string]*signing.NarInfo{"test.narinfo": tc.info})
+			signatures, err := signing.SignNarInfos(ctx, tc.key, map[string]*signing.NarInfo{"test.narinfo": tc.info})
 			if err == nil || len(signatures) != 0 {
 				t.Fatalf("got %v, %v; want no signatures and an error", signatures, err)
 			}

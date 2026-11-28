@@ -101,16 +101,6 @@ func (s *ExternalSigner) Close() {
 	s.drop()
 }
 
-// Sign sends base64 fingerprints and verifies the returned signatures.
-func (s *ExternalSigner) Sign(ctx context.Context, infos map[string]*NarInfo) (map[string]string, error) {
-	fingerprints, err := NarInfoFingerprints(infos)
-	if err != nil {
-		return nil, err
-	}
-
-	return s.SignFingerprints(ctx, fingerprints)
-}
-
 // SignFingerprints sends base64 fingerprints and verifies the returned signatures.
 func (s *ExternalSigner) SignFingerprints(ctx context.Context, fingerprints map[string][]byte) (map[string]string, error) {
 	if len(fingerprints) == 0 {

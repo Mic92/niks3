@@ -78,20 +78,6 @@ func LoadKeyFromFile(path string) (*Key, error) {
 	return ParseKey(strings.TrimSpace(string(content)))
 }
 
-// Sign returns "name:base64-signature" strings keyed like infos.
-func (k *Key) Sign(ctx context.Context, infos map[string]*NarInfo) (map[string]string, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("signing canceled: %w", err)
-	}
-
-	fingerprints, err := NarInfoFingerprints(infos)
-	if err != nil {
-		return nil, err
-	}
-
-	return k.SignFingerprints(ctx, fingerprints)
-}
-
 // SignFingerprints returns "name:base64-signature" strings keyed like fingerprints.
 func (k *Key) SignFingerprints(ctx context.Context, fingerprints map[string][]byte) (map[string]string, error) {
 	if k == nil {
