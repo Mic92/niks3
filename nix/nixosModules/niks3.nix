@@ -304,6 +304,15 @@ in
       description = "The niks3-server package.";
     };
 
+    extraArgs = lib.mkOption {
+      type = lib.types.str;
+      default = "";
+      description = ''
+        Additional raw command-line arguments supplied to niks3-server.
+        Escape sequences like %h are interpreted by systemd.
+      '';
+    };
+
     httpAddr = lib.mkOption {
       type = lib.types.str;
       default = "127.0.0.1:5751";
@@ -817,7 +826,9 @@ in
         Type = "notify";
         NotifyAccess = "main";
         WatchdogSec = "30s";
-        ExecStart = "${lib.getExe' cfg.serverPackage "niks3-server"} ${utils.escapeSystemdExecArgs serverArgs}";
+        ExecStart =
+          "${lib.getExe' cfg.serverPackage "niks3-server"} ${utils.escapeSystemdExecArgs serverArgs}"
+          + lib.optionalString (cfg.extraArgs != "") " ${cfg.extraArgs}";
         User = cfg.user;
         Group = cfg.group;
         Restart = "always";
