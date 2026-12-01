@@ -203,13 +203,15 @@ let
     cfg.httpAddr
     "--s3-endpoint"
     cfg.s3.endpoint
-    "--s3-bucket"
-    cfg.s3.bucket
     "--s3-use-ssl=${lib.boolToString cfg.s3.useSSL}"
     "--s3-bucket-lookup"
     cfg.s3.bucketLookup
     "--api-token-path"
     (toString cfg.apiTokenFile)
+  ]
+  ++ lib.optionals (cfg.s3.bucket != null) [
+    "--s3-bucket"
+    cfg.s3.bucket
   ]
   ++ lib.optionals (cfg.s3.region != "") [
     "--s3-region"
@@ -341,9 +343,10 @@ in
       };
 
       bucket = lib.mkOption {
-        type = lib.types.str;
+        type = lib.types.nullOr lib.types.str;
+        default = null;
         example = "niks3-bucket";
-        description = "S3 bucket name.";
+        description = "S3 bucket name. If unset, $NIKS3_S3_BUCKET is used.";
       };
 
       region = lib.mkOption {
