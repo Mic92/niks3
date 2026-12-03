@@ -958,6 +958,167 @@ func TestPinProtectsFromGC(t *testing.T) {
 	t.Log("Pin successfully protected closure from garbage collection")
 }
 
+func TestPinProtectsFromGCPrefix(t *testing.T) {
+	t.Parallel()
+
+	service := createTestService(t)
+	service.S3Prefix = "caches/nix"
+	t.Cleanup(func() { service.Close() })
+
+	testService := &server.Service{
+		Pool:          service.Pool,
+		MinioClient:   service.MinioClient,
+		PresignClient: service.PresignClient,
+		Bucket:        service.Bucket,
+		S3Prefix:      service.S3Prefix,
+		APIToken:      testAuthToken,
+		S3RateLimiter: service.S3RateLimiter,
+		S3Concurrency: service.S3Concurrency,
+		GCTasks:       server.NewGCTaskStore(),
+		Metrics:       service.Metrics,
+	}
+
+	// Initialize the bucket with nix-cache-info
+	err := testService.InitializeBucket(t.Context())
+	ok(t, err)
+
+	mux := http.NewServeMux()
+	registerTestHandlers(mux, testService)
+	mux.HandleFunc("POST /api/pins/{name}", testService.RequireScope(oidc.ScopeWrite, testService.CreatePinHandler))
+	mux.HandleFunc("DELETE /api/closures", testService.RequireScope(oidc.ScopeWrite, testService.CleanupClosuresOlder))
+	mux.HandleFunc("GET /api/gc/status", testService.RequireScope(oidc.ScopeWrite, testService.GCStatusHandler))
+
+	ts := httptest.NewServer(mux)
+
+	t.Cleanup(func() { ts.Close() })
+
+	ctx := t.Context()
+	nixEnv := setupIsolatedNixStore(t)
+
+	// Create two store paths - one will be pinned, one won't
+	pinnedFile := filepath.Join(t.TempDir(), "pinned-file.txt")
+	err = os.WriteFile(pinnedFile, []byte("pinned content"), 0o600)
+	ok(t, err)
+
+	unpinnedFile := filepath.Join(t.TempDir(), "unpinned-file.txt")
+	err = os.WriteFile(unpinnedFile, []byte("unpinned content"), 0o600)
+	ok(t, err)
+
+	pinnedStorePath := nixStoreAdd(t, nixEnv, pinnedFile)
+	unpinnedStorePath := nixStoreAdd(t, nixEnv, unpinnedFile)
+
+	t.Logf("Pinned store path: %s", pinnedStorePath)
+	t.Logf("Unpinned store path: %s", unpinnedStorePath)
+
+	err = pushToServer(ctx, ts.URL, testAuthToken, []string{pinnedStorePath}, nixEnv)
+	ok(t, err)
+	err = pushToServer(ctx, ts.URL, testAuthToken, []string{unpinnedStorePath}, nixEnv)
+	ok(t, err)
+
+	pinnedHash, _, _ := strings.Cut(filepath.Base(pinnedStorePath), "-")
+	unpinnedHash, _, _ := strings.Cut(filepath.Base(unpinnedStorePath), "-")
+
+	c, err := client.NewClient(ctx, ts.URL, testAuthToken)
+	ok(t, err)
+
+	// A pin request in flight: GC must skip its closure, not wait or fail.
+	pinTx, err := testService.Pool.Begin(ctx)
+	ok(t, err)
+
+	// Without this a failing test hangs the cleanup behind the lock.
+	defer func() { _ = pinTx.Rollback(context.WithoutCancel(ctx)) }()
+
+	_, err = pinTx.Exec(ctx, "SELECT updated_at FROM closures WHERE key = $1 FOR SHARE", pinnedHash+".narinfo")
+	ok(t, err)
+
+	_, err = pinTx.Exec(ctx,
+		"INSERT INTO pins (name, narinfo_key, store_path) VALUES ('myapp', $1, $2)", pinnedHash+".narinfo", pinnedStorePath)
+	ok(t, err)
+
+	gcDone := make(chan error, 1)
+
+	go func() {
+		_, err := c.RunGarbageCollection(ctx, "0s", "0s", true)
+		gcDone <- err
+	}()
+
+	select {
+	case err := <-gcDone:
+		ok(t, err)
+	case <-time.After(testwait.Hung):
+		t.Fatal("GC blocked behind the pin request's row lock")
+	}
+
+	ok(t, pinTx.Commit(ctx))
+
+	closureCount := func(hash string) int {
+		var n int
+
+		ok(t, testService.Pool.QueryRow(ctx, "SELECT COUNT(*) FROM closures WHERE key = $1", hash+".narinfo").Scan(&n))
+
+		return n
+	}
+
+	if n := closureCount(pinnedHash); n != 1 {
+		t.Fatalf("closure being pinned was collected (count=%d)", n)
+	}
+
+	if n := closureCount(unpinnedHash); n != 0 {
+		t.Fatalf("unpinned closure survived GC that ran during the pin request (count=%d)", n)
+	}
+
+	// Create (update) the pin for the first path through the API.
+	err = c.CreatePin(ctx, "myapp", pinnedStorePath)
+	ok(t, err)
+
+	// Verify pin exists in S3
+	pinObj, err := testService.MinioClient.GetObject(ctx, testService.Bucket, testService.S3Prefix+"/pins/myapp", minio.GetObjectOptions{})
+	ok(t, err)
+
+	pinContent, err := io.ReadAll(pinObj)
+	ok(t, err)
+
+	if err := pinObj.Close(); err != nil {
+		t.Logf("Failed to close pin object: %v", err)
+	}
+
+	if string(pinContent) != pinnedStorePath {
+		t.Errorf("Pin content mismatch: got %q, want %q", string(pinContent), pinnedStorePath)
+	}
+
+	// Run garbage collection with force mode (immediate deletion)
+	_, err = c.RunGarbageCollection(ctx, "0s", "0s", true)
+	ok(t, err)
+
+	// Verify pinned closure still exists
+	var pinnedClosureCount int
+
+	err = testService.Pool.QueryRow(ctx, "SELECT COUNT(*) FROM closures WHERE key = $1", pinnedHash+".narinfo").Scan(&pinnedClosureCount)
+	ok(t, err)
+
+	if pinnedClosureCount != 1 {
+		t.Errorf("Expected pinned closure to exist, but got count=%d", pinnedClosureCount)
+	}
+
+	// Verify unpinned closure was deleted
+	var unpinnedClosureCount int
+
+	err = testService.Pool.QueryRow(ctx, "SELECT COUNT(*) FROM closures WHERE key = $1", unpinnedHash+".narinfo").Scan(&unpinnedClosureCount)
+	ok(t, err)
+
+	if unpinnedClosureCount != 0 {
+		t.Errorf("Expected unpinned closure to be deleted, but got count=%d", unpinnedClosureCount)
+	}
+
+	// Verify pinned narinfo still exists in S3
+	_, err = testService.MinioClient.StatObject(ctx, testService.Bucket, testService.S3Prefix+"/"+pinnedHash+".narinfo", minio.StatObjectOptions{})
+	if err != nil {
+		t.Errorf("Pinned narinfo should still exist in S3: %v", err)
+	}
+
+	t.Log("Pin successfully protected closure from garbage collection")
+}
+
 // Two builds of one derivation differ. The cache serves the build that was
 // signed first, and the push of the second build learns which one that is.
 func TestClientPublishesTheFirstBuild(t *testing.T) {

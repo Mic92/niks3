@@ -42,7 +42,7 @@ func (s *Service) cleanupPendingClosures(ctx context.Context, duration time.Dura
 				return fmt.Errorf("rate limiter: %w", err)
 			}
 
-			err := coreClient.AbortMultipartUpload(egCtx, s.Bucket, upload.ObjectKey, upload.UploadID)
+			err := coreClient.AbortMultipartUpload(egCtx, s.Bucket, s.s3Key(upload.ObjectKey), upload.UploadID)
 			if abortSucceeded(err) {
 				s.S3RateLimiter.RecordSuccess()
 

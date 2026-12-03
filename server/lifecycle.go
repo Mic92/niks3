@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
@@ -19,7 +21,7 @@ const (
 )
 
 // abortsNARUploads reports whether r aborts incomplete multipart uploads of NARs.
-func abortsNARUploads(r lifecycle.Rule) bool {
+func abortsNARUploads(r lifecycle.Rule, narKeyPrefix string) bool {
 	if r.Status != ruleEnabled || r.AbortIncompleteMultipartUpload.DaysAfterInitiation <= 0 {
 		return false
 	}
@@ -32,14 +34,20 @@ func abortsNARUploads(r lifecycle.Rule) bool {
 		}
 	}
 
-	// The rule covers NARs if its prefix is a prefix of "nar/".
-	return strings.HasPrefix(narPrefix, prefix)
+	// The rule covers NARs if its prefix is a prefix of `narKeyPrefix`.
+	return strings.HasPrefix(narKeyPrefix, prefix)
 }
 
 // ensureAbortUploadsRule makes S3 abort multipart uploads niks3 lost track of,
 // as a backstop for cleanupPendingClosures. It keeps the bucket's other rules
 // and leaves an operator's own abort rule alone.
 func (s *Service) ensureAbortUploadsRule(ctx context.Context) {
+	narKeyPrefix := s.s3Key(narPrefix)
+	ruleID := abortUploadsRuleID
+	if s.S3Prefix != "" {
+		ruleID += fmt.Sprintf("-%x", sha256.Sum256([]byte(s.S3Prefix)))
+	}
+
 	days := s.AbortIncompleteUploadsDays
 	if days <= 0 {
 		return
@@ -64,24 +72,24 @@ func (s *Service) ensureAbortUploadsRule(ctx context.Context) {
 	}
 
 	for _, r := range cfg.Rules {
-		if r.ID == abortUploadsRuleID {
-			if int(r.AbortIncompleteMultipartUpload.DaysAfterInitiation) == days && r.Status == ruleEnabled {
+		if r.ID == ruleID {
+			if int(r.AbortIncompleteMultipartUpload.DaysAfterInitiation) == days && abortsNARUploads(r, narKeyPrefix) {
 				return
 			}
 
 			continue
 		}
 
-		if abortsNARUploads(r) {
+		if abortsNARUploads(r, narKeyPrefix) {
 			return
 		}
 	}
 
-	cfg.Rules = slices.DeleteFunc(cfg.Rules, func(r lifecycle.Rule) bool { return r.ID == abortUploadsRuleID })
+	cfg.Rules = slices.DeleteFunc(cfg.Rules, func(r lifecycle.Rule) bool { return r.ID == ruleID })
 	cfg.Rules = append(cfg.Rules, lifecycle.Rule{
-		ID:         abortUploadsRuleID,
+		ID:         ruleID,
 		Status:     ruleEnabled,
-		RuleFilter: lifecycle.Filter{Prefix: narPrefix},
+		RuleFilter: lifecycle.Filter{Prefix: narKeyPrefix},
 		AbortIncompleteMultipartUpload: lifecycle.AbortIncompleteMultipartUpload{
 			DaysAfterInitiation: lifecycle.ExpirationDays(days),
 		},

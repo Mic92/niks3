@@ -361,7 +361,7 @@ func (s *Service) CompleteMultipartUploadHandler(w http.ResponseWriter, r *http.
 	}
 
 	// Complete multipart upload
-	_, err := coreClient.CompleteMultipartUpload(r.Context(), s.Bucket, req.ObjectKey, req.UploadID, completeParts, minio.PutObjectOptions{})
+	_, err := coreClient.CompleteMultipartUpload(r.Context(), s.Bucket, s.s3Key(req.ObjectKey), req.UploadID, completeParts, minio.PutObjectOptions{})
 	if err != nil {
 		// The completion may have succeeded despite the error (lost response, or
 		// a retry hitting an already-finalized upload). Accept it if the object
@@ -487,7 +487,7 @@ func (s *Service) objectExistsInS3(ctx context.Context, objectKey string) (bool,
 		return false, fmt.Errorf("rate limiter: %w", err)
 	}
 
-	_, err := s.MinioClient.StatObject(ctx, s.Bucket, objectKey, minio.StatObjectOptions{})
+	_, err := s.MinioClient.StatObject(ctx, s.Bucket, s.s3Key(objectKey), minio.StatObjectOptions{})
 	if err != nil {
 		if isRateLimitError(err) {
 			s.S3RateLimiter.RecordThrottle()
@@ -633,7 +633,7 @@ func (s *Service) removeNarinfos(ctx context.Context, keys []string) error {
 
 	objects := make(chan minio.ObjectInfo, len(keys))
 	for _, key := range keys {
-		objects <- minio.ObjectInfo{Key: key}
+		objects <- minio.ObjectInfo{Key: s.s3Key(key)}
 	}
 
 	close(objects)

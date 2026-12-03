@@ -41,6 +41,7 @@ type options struct {
 	S3UseSSL       bool
 	S3UseIAM       bool
 	S3Bucket       string
+	S3Prefix       string
 	S3Region       string
 	S3BucketLookup minio.BucketLookupType
 	S3Concurrency  int
@@ -114,6 +115,7 @@ type Service struct {
 	// unless a separate public S3 URL is configured.
 	PresignClient         *minio.Client
 	Bucket                string
+	S3Prefix              string
 	S3Concurrency         int
 	S3RateLimiter         *ratelimit.AdaptiveRateLimiter
 	APIToken              string
@@ -258,6 +260,7 @@ func runServer(opts *options) error {
 		MinioClient:                minioClient,
 		PresignClient:              presignClient,
 		Bucket:                     opts.S3Bucket,
+		S3Prefix:                   opts.S3Prefix,
 		S3Concurrency:              opts.S3Concurrency,
 		S3RateLimiter:              ratelimit.NewAdaptiveRateLimiter(opts.S3RateLimit, "s3"),
 		APIToken:                   opts.APIToken,

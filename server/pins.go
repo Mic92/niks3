@@ -209,7 +209,7 @@ func (s *Service) DeletePinHandler(w http.ResponseWriter, r *http.Request) {
 
 	pinKey := "pins/" + name
 
-	err = s.MinioClient.RemoveObject(r.Context(), s.Bucket, pinKey, minio.RemoveObjectOptions{})
+	err = s.MinioClient.RemoveObject(r.Context(), s.Bucket, s.s3Key(pinKey), minio.RemoveObjectOptions{})
 	if err != nil {
 		// Log but don't fail - the database is the source of truth
 		slog.Warn("Failed to delete pin from S3", "key", pinKey, "error", err)
