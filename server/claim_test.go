@@ -2,9 +2,12 @@ package server_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -397,6 +400,39 @@ func TestClaim_CollectedWithItsObjects(t *testing.T) {
 func verifyingPush(t *testing.T, service *server.Service, bld build) server.PendingClosureResponse {
 	t.Helper()
 
+	rr := testRequest(t, &TestRequest{method: "POST", path: "/api/pushes", body: verifyingPushBody(t, bld), handler: service.CreatePushHandler})
+
+	var resp server.PendingClosureResponse
+
+	ok(t, json.Unmarshal(rr.Body.Bytes(), &resp))
+
+	return resp
+}
+
+// sendPush sends a push off the test goroutine. The test checks the
+// answer with pushAnswer on its own.
+func sendPush(ctx context.Context, service *server.Service, body []byte) *httptest.ResponseRecorder {
+	rr := httptest.NewRecorder()
+	service.CreatePushHandler(rr, httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/pushes", bytes.NewReader(body)))
+
+	return rr
+}
+
+func pushAnswer(t *testing.T, rr *httptest.ResponseRecorder) server.PendingClosureResponse {
+	t.Helper()
+
+	httpOkDepth(t, rr)
+
+	var resp server.PendingClosureResponse
+
+	ok(t, json.Unmarshal(rr.Body.Bytes(), &resp))
+
+	return resp
+}
+
+func verifyingPushBody(t *testing.T, bld build) []byte {
+	t.Helper()
+
 	objects := make([]map[string]any, 0, 2*len(bld.outputs))
 	for out, key := range bld.keys() {
 		objects = append(objects,
@@ -407,13 +443,7 @@ func verifyingPush(t *testing.T, service *server.Service, bld build) server.Pend
 	body, err := json.Marshal(map[string]any{"roots": bld.keys(), "verify_s3": true, "objects": objects})
 	ok(t, err)
 
-	rr := testRequest(t, &TestRequest{method: "POST", path: "/api/pushes", body: body, handler: service.CreatePushHandler})
-
-	var resp server.PendingClosureResponse
-
-	ok(t, json.Unmarshal(rr.Body.Bytes(), &resp))
-
-	return resp
+	return body
 }
 
 // putObject puts a file under key into the bucket, as an upload would.
@@ -882,9 +912,13 @@ func TestClaim_PushRecordingMeanwhileIsSeen(t *testing.T) {
 	lost.commit(t, service)
 	putObject(t, service, key)
 
-	var fired atomic.Bool
+	var (
+		fired  atomic.Bool
+		answer *httptest.ResponseRecorder
+	)
 
 	verified := make(chan struct{})
+	body := verifyingPushBody(t, next)
 
 	afterQuery(t, service, "RecordPendingObjects", func() {
 		if fired.Swap(true) {
@@ -894,7 +928,7 @@ func TestClaim_PushRecordingMeanwhileIsSeen(t *testing.T) {
 		go func() {
 			defer close(verified)
 
-			verifyingPush(t, service, next)
+			answer = sendPush(t.Context(), service, body)
 		}()
 
 		// Until the verifying push waits for this push, or returns without waiting.
@@ -914,6 +948,7 @@ func TestClaim_PushRecordingMeanwhileIsSeen(t *testing.T) {
 	})
 
 	<-verified
+	pushAnswer(t, answer)
 
 	if n := countRows(t, service, `SELECT count(*) FROM objects WHERE key = $1 AND deleted_at IS NULL`, key); n != 1 {
 		t.Errorf("narinfo %s was tombstoned though a push recorded a pending row for it meanwhile", key)
@@ -938,10 +973,16 @@ func TestClaim_PushRecordingLaterWaits(t *testing.T) {
 	var (
 		fired  atomic.Bool
 		waited atomic.Bool
-		later  server.PendingClosureResponse
+		answer *httptest.ResponseRecorder
 	)
 
 	recorded := make(chan struct{})
+
+	body, err := json.Marshal(map[string]any{"roots": other.keys(), "objects": []map[string]any{
+		{"key": key, "type": "narinfo", "refs": []string{other.nars[0]}},
+		{"key": other.nars[0], "type": "nar", "refs": []string{}},
+	}})
+	ok(t, err)
 
 	beforeQuery(t, service, "MarkLostObjects", func() {
 		if fired.Swap(true) {
@@ -951,10 +992,7 @@ func TestClaim_PushRecordingLaterWaits(t *testing.T) {
 		go func() {
 			defer close(recorded)
 
-			later = createPush(t, service, other.keys(), []map[string]any{
-				{"key": key, "type": "narinfo", "refs": []string{other.nars[0]}},
-				{"key": other.nars[0], "type": "nar", "refs": []string{}},
-			})
+			answer = sendPush(t.Context(), service, body)
 		}()
 
 		// Until the later push waits for the lock, or has returned.
@@ -977,6 +1015,8 @@ func TestClaim_PushRecordingLaterWaits(t *testing.T) {
 	}
 
 	<-recorded
+
+	later := pushAnswer(t, answer)
 
 	if !waited.Load() {
 		t.Errorf("a push recorded its rows between the lock and the tombstoning statement: it did not wait")
