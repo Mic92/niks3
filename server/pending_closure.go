@@ -305,7 +305,8 @@ func (s *Service) objectsToUpload(
 // their listings, and the rows of those NARs. Like a row GC marked, a
 // tombstoned row is absent: a later push uploads it again, a claim of its
 // narinfo key is won rather than answered as published, and the commit or
-// the registration of an upload sets its refs to those of the push. A row
+// the registration of an upload sets its refs to those of the push, keeping
+// its old ones but NARs, such as a build log the push does not have. A row
 // read tombstoned is left: the push did not ask S3 for it, and another push
 // may have uploaded it since. A row the push read is tombstoned only while
 // it still has the refs read. One that was committed again with the same

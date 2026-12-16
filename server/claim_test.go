@@ -498,6 +498,55 @@ func TestClaim_RegisteredLostBuildIsReplaced(t *testing.T) {
 	}
 }
 
+// S3 lost the narinfo file of a build committed with its build log. A
+// verifying push of another build, without the log, publishes its own. The
+// narinfo still refers to the log, so GC keeps it.
+func TestClaim_ReplacedNarinfoKeepsTheLog(t *testing.T) {
+	t.Parallel()
+
+	for _, registered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("registered=%v", registered), func(t *testing.T) {
+			t.Parallel()
+
+			service := claimService(t)
+			defer service.Close()
+
+			lost, next := newBuild(1, 1, 1), newBuild(1, 2, 1)
+			key := lost.keys()[0]
+			logKey := "log/" + strings.Repeat("0", 32) + "-test.drv"
+
+			id := createPush(t, service, lost.keys(), []map[string]any{
+				{"key": key, "type": "narinfo", "refs": []string{lost.nars[0], logKey}},
+				{"key": lost.nars[0], "type": "nar", "refs": []string{}},
+				{"key": logKey, "type": "build_log", "refs": []string{}},
+			}).ID
+			lost.sign(t, service, id)
+			completePush(t, service, id)
+			putObject(t, service, lost.nars[0])
+			putObject(t, service, logKey)
+
+			resp := verifyingPush(t, service, next)
+			next.sign(t, service, resp.ID)
+
+			if registered {
+				for _, k := range []string{next.nars[0], key} {
+					body, err := json.Marshal(map[string]any{"object_key": k, "push_id": resp.ID})
+					ok(t, err)
+					testRequest(t, &TestRequest{method: "POST", path: "/api/uploads/complete", body: body, handler: service.CompleteUploadHandler})
+				}
+			}
+
+			completePush(t, service, resp.ID)
+			collectGarbage(t, service)
+			collectGarbage(t, service)
+
+			if countRows(t, service, `SELECT count(*) FROM objects WHERE key = $1`, logKey) != 1 || !objectInS3(t, service, logKey) {
+				t.Errorf("GC deleted the build log %s, which S3 never lost", logKey)
+			}
+		})
+	}
+}
+
 // S3 lost the narinfo file of a committed build, not its NAR. A verifying
 // push of another build is told to upload the narinfo, and publishes its own.
 func TestClaim_LostNarinfoIsReplaced(t *testing.T) {

@@ -864,9 +864,13 @@ FROM pending_objects AS po
 WHERE po.key = $1::varchar AND po.pending_closure_id = $2::bigint
 ON CONFLICT (key) DO UPDATE SET
     -- As in commit_pending_closure: a tombstoned object was uploaded again
-    -- and gets the new references.
+    -- and gets the new references, with its old ones but NARs.
     refs = CASE
-        WHEN objects.deleted_at IS NOT NULL THEN excluded.refs
+        WHEN objects.deleted_at IS NOT NULL THEN ARRAY(
+            SELECT DISTINCT r
+            FROM unnest(objects.refs || excluded.refs) AS r
+            WHERE r NOT LIKE 'nar/%' OR r = any(excluded.refs)
+        )
         ELSE ARRAY(SELECT DISTINCT unnest(objects.refs || excluded.refs))
     END,
     size = coalesce(objects.size, excluded.size),
