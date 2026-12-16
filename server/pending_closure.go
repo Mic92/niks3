@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"math"
@@ -19,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/klauspost/compress/zstd"
 	"github.com/minio/minio-go/v7"
 	"golang.org/x/sync/errgroup"
 )
@@ -378,9 +380,10 @@ func markLost(
 // dropStaleNarinfos marks for re-upload narinfos (and their listings) that may point
 // at a NAR S3 has lost. The database records every NAR ever pushed for a
 // store path in the narinfo's refs, but the narinfo in S3 names only one of
-// them, and we cannot tell which without reading it. So any lost NAR marks
-// the narinfo as stale. NARs carried by this push are skipped because they
-// will be in S3 again afterwards. It returns the NARs S3 has lost.
+// them. So a narinfo with a lost NAR in its refs is read, and is stale unless
+// it names a NAR S3 still has or this push carries; one that cannot be read
+// is stale. NARs carried by this push are skipped because they will be in S3
+// again afterwards. It returns the NARs S3 has lost.
 func (s *Service) dropStaleNarinfos(
 	ctx context.Context,
 	present map[string]bool,
@@ -418,6 +421,18 @@ func (s *Service) dropStaleNarinfos(
 			continue
 		}
 
+		if present[narinfo] {
+			served, err := s.servedNar(ctx, narinfo)
+			if err != nil {
+				return nil, err
+			}
+
+			_, pushed := objectsMap[served]
+			if narRe.MatchString(served) && (pushed || (slices.Contains(refs, served) && !missing[served])) {
+				continue
+			}
+		}
+
 		slog.Warn("Narinfo references a NAR missing from S3, will re-upload", "narinfo", narinfo)
 		delete(present, narinfo)
 
@@ -429,6 +444,63 @@ func (s *Service) dropStaleNarinfos(
 	}
 
 	return slices.Collect(maps.Keys(missing)), nil
+}
+
+// servedNar returns the URL a narinfo in S3 names, or "" if the narinfo is
+// gone or cannot be read.
+func (s *Service) servedNar(ctx context.Context, key string) (string, error) {
+	if err := s.S3RateLimiter.Wait(ctx); err != nil {
+		return "", fmt.Errorf("rate limiter: %w", err)
+	}
+
+	obj, err := s.MinioClient.GetObject(ctx, s.Bucket, key, minio.GetObjectOptions{})
+	if err != nil {
+		return "", fmt.Errorf("failed to read narinfo %q: %w", key, err)
+	}
+
+	defer func() { _ = obj.Close() }()
+
+	info, err := obj.Stat()
+	if err != nil {
+		if minio.ToErrorResponse(err).Code == minio.NoSuchKey {
+			return "", nil
+		}
+
+		return "", fmt.Errorf("failed to read narinfo %q: %w", key, err)
+	}
+
+	var body io.Reader = obj
+
+	if strings.EqualFold(objectContentEncoding(&info), "zstd") {
+		decoder, ok := zstdDecoderPool.Get().(*zstd.Decoder)
+		if !ok {
+			return "", errors.New("invalid decoder type from pool")
+		}
+
+		defer zstdDecoderPool.Put(decoder)
+
+		// An unreadable narinfo is stale.
+		if decoder.Reset(obj) != nil {
+			return "", nil
+		}
+
+		defer func() { _ = decoder.Reset(nil) }()
+
+		body = decoder
+	}
+
+	plain, err := io.ReadAll(io.LimitReader(body, maxNarinfoSize))
+	if err != nil {
+		return "", nil
+	}
+
+	for line := range strings.Lines(string(plain)) {
+		if url, found := strings.CutPrefix(strings.TrimSpace(line), "URL: "); found {
+			return url, nil
+		}
+	}
+
+	return "", nil
 }
 
 // dropMissingFromS3 removes from present the keys S3 does not have.

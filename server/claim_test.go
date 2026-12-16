@@ -547,6 +547,36 @@ func TestClaim_ReplacedNarinfoKeepsTheLog(t *testing.T) {
 	}
 }
 
+// A narinfo row refers to a NAR S3 lost, and to the NAR its file in S3
+// names, which S3 still has. A verifying push leaves the narinfo.
+func TestClaim_NarinfoNamingAKeptNarIsLeft(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	ctx := t.Context()
+
+	key, gone, served := newBuild(1, 1, 1).keys()[0], newBuild(1, 1, 1).nars[0], newBuild(1, 2, 1).nars[0]
+
+	_, err := service.Pool.Exec(ctx, `INSERT INTO objects (key, refs) VALUES ($1, $2), ($3, '{}'), ($4, '{}')`,
+		key, []string{gone, served}, gone, served)
+	ok(t, err)
+	putTestObject(ctx, t, service, key, zstdCompress(t, []byte("StorePath: /nix/store/x\nURL: "+served+"\n")),
+		minio.PutObjectOptions{ContentEncoding: "zstd"})
+	putObject(t, service, served)
+
+	resp := verifyingPush(t, service, newBuild(1, 3, 1))
+
+	if _, pending := resp.PendingObjects[key]; pending {
+		t.Errorf("narinfo %s is to be uploaded again, though its file names %s, which S3 has", key, served)
+	}
+
+	if n := countRows(t, service, `SELECT count(*) FROM objects WHERE key = $1 AND deleted_at IS NULL`, key); n != 1 {
+		t.Errorf("narinfo %s was tombstoned, though its file names %s, which S3 has", key, served)
+	}
+}
+
 // S3 lost the narinfo file of a committed build, not its NAR. A verifying
 // push of another build is told to upload the narinfo, and publishes its own.
 func TestClaim_LostNarinfoIsReplaced(t *testing.T) {
