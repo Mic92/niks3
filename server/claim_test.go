@@ -598,7 +598,8 @@ func keptNarinfo(t *testing.T, service *server.Service) (string, string) {
 }
 
 // A narinfo row refers to a NAR S3 lost, and to the NAR its file in S3
-// names, which S3 still has. A verifying push leaves the narinfo.
+// names, which S3 still has. A verifying push leaves the narinfo, and drops
+// the lost NAR from its refs, so that a later one reads neither again.
 func TestClaim_NarinfoNamingAKeptNarIsLeft(t *testing.T) {
 	t.Parallel()
 
@@ -617,6 +618,25 @@ func TestClaim_NarinfoNamingAKeptNarIsLeft(t *testing.T) {
 
 	if n := countRows(t, service, `SELECT count(*) FROM objects WHERE key = $1 AND deleted_at IS NULL`, key); n != 1 {
 		t.Errorf("narinfo %s was tombstoned, though its file names %s, which S3 has", key, served)
+	}
+
+	gone := newBuild(1, 1, 1).nars[0]
+
+	var reads atomic.Int32
+
+	beforeS3Request(t, service, func(r *http.Request) {
+		if (r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/"+key)) || strings.HasSuffix(r.URL.Path, "/"+gone) {
+			reads.Add(1)
+		}
+	})
+	beforeQuery(t, service, "AwaitRecordingPushes", func() {
+		t.Error("a later verifying push waited for recording pushes")
+	})
+
+	verifyingPush(t, service, newBuild(1, 4, 1))
+
+	if n := reads.Load(); n != 0 {
+		t.Errorf("a later verifying push read narinfo %s or NAR %s again, %d times", key, gone, n)
 	}
 }
 

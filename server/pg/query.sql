@@ -106,7 +106,8 @@ WHERE key = any($1::varchar []) AND deleted_at IS NULL;
 -- name: MarkLostObjects :exec
 -- Tombstones the objects a verifying push asks to upload again, as S3 lost
 -- them or a NAR they refer to, so that any push counts them as absent and
--- uploads them again. An object given with refs
+-- uploads them again. An object given with unref stays live and loses those
+-- refs instead. An object given with refs
 -- is tombstoned only while its row still has them: another push may have
 -- uploaded and committed it since they were read. One committed again with
 -- the same refs is tombstoned all the same. A row for which another push
@@ -115,9 +116,9 @@ WHERE key = any($1::varchar []) AND deleted_at IS NULL;
 -- commit needs it live. A row that is tombstoned already is left with its marks.
 -- Rows are locked in byte order, as in commit_pending_closure.
 WITH lost AS (
-    SELECT o.key
+    SELECT o.key, t.unref
     FROM objects AS o
-    INNER JOIN jsonb_to_recordset(sqlc.arg(objects)::jsonb) AS t (key varchar, refs varchar []) ON t.key = o.key
+    INNER JOIN jsonb_to_recordset(sqlc.arg(objects)::jsonb) AS t (key varchar, refs varchar [], unref varchar []) ON t.key = o.key
     WHERE (t.refs IS NULL OR o.refs = t.refs)
       AND o.deleted_at IS NULL
       AND NOT EXISTS (
@@ -137,8 +138,12 @@ WITH lost AS (
 
 UPDATE objects AS o
 SET
-    deleted_at = timezone('UTC', now()),
-    first_deleted_at = timezone('UTC', now())
+    refs = CASE
+        WHEN lost.unref IS NULL THEN o.refs
+        ELSE ARRAY(SELECT r FROM unnest(o.refs) AS r WHERE NOT r = any(lost.unref))
+    END,
+    deleted_at = CASE WHEN lost.unref IS NULL THEN timezone('UTC', now()) ELSE o.deleted_at END,
+    first_deleted_at = CASE WHEN lost.unref IS NULL THEN timezone('UTC', now()) ELSE o.first_deleted_at END
 FROM lost
 WHERE o.key = lost.key;
 
