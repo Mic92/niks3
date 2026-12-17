@@ -674,23 +674,32 @@ func (q *Queries) LockOldClosures(ctx context.Context, updatedAt pgtype.Timestam
 }
 
 const markLostObjects = `-- name: MarkLostObjects :exec
-WITH lost AS (
+WITH t AS (
+    SELECT *
+    FROM jsonb_to_recordset($1::jsonb) AS t (key varchar, refs varchar [], unref varchar [])
+),
+-- The given keys other pushes refer to or have as roots: each table is
+-- scanned once and joined, not scanned again for each row.
+referred AS (
+    SELECT r.key
+    FROM pending_objects AS po, unnest(po.refs) AS r (key)
+    WHERE po.pending_closure_id <> $2::bigint AND r.key IN (SELECT t.key FROM t)
+    UNION
+    SELECT r.key
+    FROM pending_closures AS pc, unnest(pc.roots || pc.key) AS r (key)
+    WHERE pc.id <> $2::bigint AND r.key IN (SELECT t.key FROM t)
+),
+lost AS (
     SELECT o.key, t.unref
     FROM objects AS o
-    INNER JOIN jsonb_to_recordset($1::jsonb) AS t (key varchar, refs varchar [], unref varchar []) ON t.key = o.key
+    INNER JOIN t ON t.key = o.key
     WHERE (t.refs IS NULL OR o.refs = t.refs)
       AND o.deleted_at IS NULL
       AND NOT EXISTS (
           SELECT 1 FROM pending_objects AS po
           WHERE po.key = o.key AND po.pending_closure_id <> $2::bigint
       )
-      AND o.key NOT IN (
-          SELECT unnest(po.refs) FROM pending_objects AS po
-          WHERE po.pending_closure_id <> $2::bigint
-          UNION ALL
-          SELECT unnest(pc.roots || pc.key) FROM pending_closures AS pc
-          WHERE pc.id <> $2::bigint
-      )
+      AND NOT EXISTS (SELECT 1 FROM referred WHERE referred.key = o.key)
     ORDER BY o.key COLLATE "C"
     FOR NO KEY UPDATE OF o
 )
