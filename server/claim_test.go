@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -741,6 +742,194 @@ func TestClaim_NarinfoReadErrorFailsThePush(t *testing.T) {
 	if n := countRows(t, service, `SELECT cardinality(refs) FROM objects WHERE key = $1`, other); n != 1 {
 		t.Errorf("narinfo %s has %d refs, though the push read its file and found one of its NARs lost", other, n)
 	}
+}
+
+// S3 fails while a verifying push reads a narinfo file, and the mark fails
+// too. The push reports both.
+func TestClaim_NarinfoReadAndMarkErrorsAreBothReported(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	key, served := keptNarinfo(t, service, 0)
+	putTestObject(t.Context(), t, service, key, []byte("StorePath: /nix/store/x\nURL: "+served+"\n"), minio.PutObjectOptions{})
+
+	_, err := service.Pool.Exec(t.Context(),
+		`CREATE FUNCTION refuse_mark() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'mark refused'; END $$`)
+	ok(t, err)
+	_, err = service.Pool.Exec(t.Context(),
+		`CREATE TRIGGER refuse_mark BEFORE UPDATE ON objects FOR EACH ROW EXECUTE FUNCTION refuse_mark()`)
+	ok(t, err)
+
+	service.MinioClient = interceptedS3Client(t, func(r *http.Request, next http.RoundTripper) (*http.Response, error) {
+		resp, err := next.RoundTrip(r)
+		if err == nil && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/"+key) {
+			resp.Body = struct {
+				io.Reader
+				io.Closer
+			}{iotest.ErrReader(errors.New("connection reset")), resp.Body}
+		}
+
+		return resp, err //nolint:wrapcheck // test transport
+	})
+
+	rr := sendPush(t.Context(), service, verifyingPushBody(t, newBuild(1, 3, 1)))
+	for _, want := range []string{"connection reset", "mark refused"} {
+		if !strings.Contains(rr.Body.String(), want) {
+			t.Errorf("a failed verifying push answered %d %q, which does not say %q", rr.Code, rr.Body.String(), want)
+		}
+	}
+}
+
+// S3 throttles a verifying push that reads a narinfo file. The push is
+// answered as throttled, so that the client tries again.
+func TestClaim_ThrottledNarinfoReadIsAnsweredAsThrottled(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	key, served := keptNarinfo(t, service, 0)
+	putTestObject(t.Context(), t, service, key, []byte("StorePath: /nix/store/x\nURL: "+served+"\n"), minio.PutObjectOptions{})
+
+	service.MinioClient = interceptedS3Client(t, func(r *http.Request, next http.RoundTripper) (*http.Response, error) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/"+key) {
+			return &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Header:     http.Header{"Content-Type": {"application/xml"}},
+				Body:       io.NopCloser(strings.NewReader(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>SlowDown</Code></Error>`)),
+				Request:    r,
+			}, nil
+		}
+
+		return next.RoundTrip(r)
+	})
+
+	if rr := sendPush(t.Context(), service, verifyingPushBody(t, newBuild(1, 3, 1))); rr.Code != http.StatusTooManyRequests {
+		t.Errorf("a verifying push S3 throttled was answered %d %q", rr.Code, rr.Body.String())
+	}
+}
+
+// firstReadWaits holds the first read of a body until release is closed,
+// and calls started before it waits.
+type firstReadWaits struct {
+	io.ReadCloser
+
+	started func()
+	release <-chan struct{}
+	waited  bool
+}
+
+func (r *firstReadWaits) Read(p []byte) (int, error) {
+	if !r.waited {
+		r.waited = true
+		r.started()
+		<-r.release
+	}
+
+	return r.ReadCloser.Read(p) //nolint:wrapcheck // test body
+}
+
+// readsWaitingForBudget counts the goroutines of this process that wait to
+// read a narinfo file until what the files held at once allows it.
+func readsWaitingForBudget() int {
+	buf := make([]byte, 1<<20)
+
+	n := runtime.Stack(buf, true)
+	for n == len(buf) {
+		buf = make([]byte, 2*len(buf))
+		n = runtime.Stack(buf, true)
+	}
+
+	waiting := 0
+
+	for g := range strings.SplitSeq(string(buf[:n]), "\n\n") {
+		if strings.Contains(g, "semaphore.(*Weighted).Acquire") && strings.Contains(g, "servedNar") {
+			waiting++
+		}
+	}
+
+	return waiting
+}
+
+// A verifying push reads more compressed narinfo files than their decoded
+// forms, at their bound, can be held at once. It never reads all at once:
+// some wait until others are done.
+func TestClaim_NarinfoReadsWaitForEachOther(t *testing.T) { //nolint:paralleltest // counts the goroutines of the process
+	service := claimService(t)
+	defer service.Close()
+
+	n := server.MaxClosureRequestBody/(server.MaxNarinfoSize+1) + 1
+	narinfos := make(map[string]bool, n)
+
+	for out := range n {
+		key, served := keptNarinfo(t, service, out)
+		putTestObject(t.Context(), t, service, key, zstdCompress(t, []byte("StorePath: /nix/store/x\nURL: "+served+"\n")),
+			minio.PutObjectOptions{ContentEncoding: "zstd"})
+		narinfos[key] = true
+	}
+
+	var (
+		mu      sync.Mutex
+		reading int
+	)
+
+	release := make(chan struct{})
+	started := func() {
+		mu.Lock()
+		defer mu.Unlock()
+
+		reading++
+	}
+
+	service.MinioClient = interceptedS3Client(t, func(r *http.Request, next http.RoundTripper) (*http.Response, error) {
+		resp, err := next.RoundTrip(r)
+
+		key := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		if err == nil && r.Method == http.MethodGet && narinfos[key] {
+			resp.Body = &firstReadWaits{ReadCloser: resp.Body, started: started, release: release}
+		}
+
+		return resp, err //nolint:wrapcheck // test transport
+	})
+
+	body := verifyingPushBody(t, newBuild(1, 3, n))
+	done := make(chan *httptest.ResponseRecorder, 1)
+
+	go func() { done <- sendPush(t.Context(), service, body) }()
+
+	var rr *httptest.ResponseRecorder
+
+	for rr == nil {
+		mu.Lock()
+		r := reading
+		mu.Unlock()
+
+		if r == n {
+			t.Errorf("a verifying push read all %d narinfo files at once", n)
+
+			break
+		}
+
+		if r > 0 && r+readsWaitingForBudget() == n {
+			break
+		}
+
+		select {
+		case rr = <-done:
+		default:
+			runtime.Gosched()
+		}
+	}
+
+	close(release)
+
+	if rr == nil {
+		rr = <-done
+	}
+
+	pushAnswer(t, rr)
 }
 
 // A narinfo file decodes to more than the proxy serves. A verifying push

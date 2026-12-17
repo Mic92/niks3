@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 
 	minio "github.com/minio/minio-go/v7"
 )
@@ -32,13 +33,17 @@ func (s *Service) handleS3Error(w http.ResponseWriter, err error, operation stri
 	return false
 }
 
-// isRateLimitError checks if a minio error (or any error in a wrapped chain)
-// is a rate limit/throttle response. S3 uses 503 with "SlowDown" error code.
-// Some S3-compatible providers may use 429 or other codes.
+// isRateLimitError checks if a minio error (or any error it wraps, joined
+// errors included) is a rate limit/throttle response. S3 uses 503 with
+// "SlowDown" error code. Some S3-compatible providers may use 429 or other codes.
 func isRateLimitError(err error) bool {
 	for err != nil {
 		if isMinioRateLimitError(err) {
 			return true
+		}
+
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			return slices.ContainsFunc(joined.Unwrap(), isRateLimitError)
 		}
 
 		err = errors.Unwrap(err)

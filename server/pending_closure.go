@@ -24,6 +24,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/minio/minio-go/v7"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 )
 
 const (
@@ -290,7 +291,7 @@ func (s *Service) objectsToUpload(
 		// What was decided is marked even when a narinfo could not be read,
 		// so that the next push reads only that one again.
 		if err := markLost(ctx, pool, pushID, existingObjects, present, check); err != nil {
-			return nil, err
+			return nil, errors.Join(err, check.unread)
 		}
 
 		if check.unread != nil {
@@ -332,7 +333,10 @@ func (s *Service) objectsToUpload(
 // push checks them again, but only if its row is still the version read
 // before its file. A push that uploads the file afterwards held a pending
 // row for it then, so no version was read, or recorded one later: the mark
-// of that push writes every row it asks to upload and leaves live.
+// of that push writes every row it asks to upload and leaves live. If that
+// mark comes after this one, it finds the refs changed and leaves the row
+// live, and the claim then answers the narinfo as published, so the client
+// does not upload it.
 func markLost(
 	ctx context.Context,
 	pool *pgxpool.Pool,
@@ -524,9 +528,13 @@ func (s *Service) servedNars(ctx context.Context, keys []string) (map[string]str
 
 	g.SetLimit(s.S3Concurrency)
 
+	// The files read at once are bounded as the request body of the push
+	// is: each read takes from this what it may hold before it holds it.
+	budget := semaphore.NewWeighted(MaxClosureRequestBody)
+
 	for _, key := range keys {
 		g.Go(func() error {
-			url, err := s.servedNar(ctx, key)
+			url, err := s.servedNar(ctx, budget, key)
 
 			mu.Lock()
 			defer mu.Unlock()
@@ -549,8 +557,10 @@ func (s *Service) servedNars(ctx context.Context, keys []string) (map[string]str
 // servedNar returns the URL a narinfo in S3 names, or "" if S3 has no such
 // file, or it is larger than maxNarinfoSize as stored or decoded, as the
 // proxy refuses to decode it, cannot be decoded, or names no URL. Any other
-// S3 error fails the push.
-func (s *Service) servedNar(ctx context.Context, key string) (string, error) {
+// S3 error fails the push. It holds the file as stored, at most the size S3
+// gives, and its decoded form, at most maxNarinfoSize+1 bytes, only once it
+// has taken both from budget.
+func (s *Service) servedNar(ctx context.Context, budget *semaphore.Weighted, key string) (string, error) {
 	if err := s.S3RateLimiter.Wait(ctx); err != nil {
 		return "", fmt.Errorf("rate limiter: %w", err)
 	}
@@ -567,8 +577,24 @@ func (s *Service) servedNar(ctx context.Context, key string) (string, error) {
 		info, err = obj.Stat()
 	}
 
+	compressed := strings.EqualFold(objectContentEncoding(&info), "zstd")
+
 	if err == nil {
-		raw, err = io.ReadAll(io.LimitReader(obj, maxNarinfoSize+1))
+		stored := int64(maxNarinfoSize) + 1
+		if info.Size >= 0 && info.Size < stored {
+			stored = info.Size + 1
+		}
+
+		held := stored
+		if compressed {
+			held += maxNarinfoSize + 1
+		}
+
+		if err = budget.Acquire(ctx, held); err == nil {
+			defer budget.Release(held)
+
+			raw, err = io.ReadAll(io.LimitReader(obj, stored))
+		}
 	}
 
 	if err != nil {
@@ -593,7 +619,7 @@ func (s *Service) servedNar(ctx context.Context, key string) (string, error) {
 
 	plain := raw
 
-	if strings.EqualFold(objectContentEncoding(&info), "zstd") {
+	if compressed {
 		decoder, ok := zstdDecoderPool.Get().(*zstd.Decoder)
 		if !ok {
 			return "", errors.New("invalid decoder type from pool")
@@ -617,9 +643,9 @@ func (s *Service) servedNar(ctx context.Context, key string) (string, error) {
 		return "", nil
 	}
 
-	for line := range strings.Lines(string(plain)) {
-		if url, found := strings.CutPrefix(strings.TrimSpace(line), "URL: "); found {
-			return url, nil
+	for line := range bytes.Lines(plain) {
+		if url, found := bytes.CutPrefix(bytes.TrimSpace(line), []byte("URL: ")); found {
+			return string(url), nil
 		}
 	}
 
