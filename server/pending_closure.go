@@ -315,8 +315,9 @@ func (s *Service) objectsToUpload(
 // it still has the refs read. One that was committed again with the same
 // refs, as the same build, is tombstoned all the same: the push then wins
 // its narinfo, and the claim deletes the narinfo file published meanwhile.
-// A row another push holds a pending row for is left, as the mark leaves
-// it: that push may commit it without an upload. The recording lock is held
+// A row another push holds a pending row for, refers to from one, or has as
+// a root is left, as the mark leaves it: that push may commit it without an
+// upload, and its commit needs it live. The recording lock is held
 // meanwhile, so that every pending row a push recorded is seen and a push
 // that records later reads the tombstone. A pending row a claim adds for a
 // claimed NAR is not recorded under that lock.

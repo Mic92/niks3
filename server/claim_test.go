@@ -961,6 +961,41 @@ func TestClaim_RowHeldByAnotherPushIsLeft(t *testing.T) {
 	}
 }
 
+// A push that does not verify publishes a build that depends on a live
+// narinfo, so it holds no pending row for the narinfo, only a reference to
+// it. A verifying push then finds the narinfo's NAR lost. It leaves the
+// row, as the mark would, and the first push commits.
+func TestClaim_RowAnotherPushRefersToIsLeft(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	lost, dependent := newBuild(1, 1, 1), newBuild(2, 1, 1)
+	key := lost.keys()[0]
+
+	lost.commit(t, service)
+	putObject(t, service, key)
+
+	held := createPush(t, service, dependent.keys(), []map[string]any{
+		{"key": dependent.keys()[0], "type": "narinfo", "refs": []string{dependent.nars[0], key}},
+		{"key": dependent.nars[0], "type": "nar", "refs": []string{}},
+		{"key": key, "type": "narinfo", "refs": []string{lost.nars[0]}},
+		{"key": lost.nars[0], "type": "nar", "refs": []string{}},
+	})
+	if _, pending := held.PendingObjects[key]; pending {
+		t.Fatalf("narinfo %s is to be uploaded by a push that does not verify", key)
+	}
+
+	verifyingPush(t, service, newBuild(1, 2, 1))
+
+	if n := countRows(t, service, `SELECT count(*) FROM objects WHERE key = $1 AND deleted_at IS NULL`, key); n != 1 {
+		t.Errorf("narinfo %s was tombstoned though another push refers to it", key)
+	}
+
+	completePush(t, service, held.ID)
+}
+
 // advisoryLockWaiters counts the backends of the test's database that wait
 // for an advisory lock, as the recording lock is.
 const advisoryLockWaiters = `SELECT count(*) FROM pg_locks AS l

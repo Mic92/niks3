@@ -684,6 +684,13 @@ WITH lost AS (
           SELECT 1 FROM pending_objects AS po
           WHERE po.key = o.key AND po.pending_closure_id <> $2::bigint
       )
+      AND o.key NOT IN (
+          SELECT unnest(po.refs) FROM pending_objects AS po
+          WHERE po.pending_closure_id <> $2::bigint
+          UNION ALL
+          SELECT unnest(pc.roots || pc.key) FROM pending_closures AS pc
+          WHERE pc.id <> $2::bigint
+      )
     ORDER BY o.key COLLATE "C"
     FOR NO KEY UPDATE OF o
 )
@@ -708,7 +715,8 @@ type MarkLostObjectsParams struct {
 // uploaded and committed it since they were read. One committed again with
 // the same refs is tombstoned all the same. A row for which another push
 // holds a pending row is left: that push may commit it without an upload.
-// A row that is tombstoned already is left with its marks.
+// So is one it refers to or has as a root, as the mark leaves it: its
+// commit needs it live. A row that is tombstoned already is left with its marks.
 // Rows are locked in byte order, as in commit_pending_closure.
 func (q *Queries) MarkLostObjects(ctx context.Context, arg MarkLostObjectsParams) error {
 	_, err := q.db.Exec(ctx, markLostObjects, arg.Objects, arg.PushID)
