@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -514,6 +515,34 @@ func (s *Service) dropStaleNarinfos(
 	return check, nil
 }
 
+// narinfoLineSize bounds the bytes of a narinfo line servedNar holds: a
+// line that names an object, whose key S3 keeps under 1024 bytes, fits.
+const narinfoLineSize = 4096
+
+// zstdMaxBlock is the largest block zstd decodes (RFC 8878, 3.1.1.2.4);
+// a frame's blocks are no larger than its window either.
+const zstdMaxBlock = 128 << 10
+
+// zstdBlockState bounds what the low-memory decoder of
+// github.com/klauspost/compress v1.20.5 holds for a block besides its
+// history and its fixed-size tables: the block as stored, as decoded, and
+// its literals, each a block and at most 33 bytes past it
+// (zstd/blockdec.go:159-213, 368-439), and its sequences, as many as a
+// block header can state (maxSequences, zstd/blockdec.go:52, 552), of three
+// ints each (zstd/seqdec.go:23-25, zstd/blockdec.go:669-671).
+const zstdBlockState = 3*(zstdMaxBlock+33) + (0x7f00+0xffff)*3*8 // ~2.6 MiB
+
+// Fails to compile if the most a narinfo read may take from the budget of
+// servedNars does not fit it, which would leave that read waiting for good.
+const _ uint64 = MaxClosureRequestBody - (maxNarinfoSize + 3*zstdMaxBlock + zstdBlockState)
+
+// narinfoWeight bounds what a decoder holds for a window: its history, the
+// window and room for two of its blocks and their overrun
+// (zstd/history.go:88-96), and zstdBlockState.
+func narinfoWeight(window uint64) int64 {
+	return int64(window + 3*min(window, zstdMaxBlock) + zstdBlockState) //nolint:gosec // window is at most maxNarinfoSize
+}
+
 // servedNars reads the narinfos in S3 as checkS3ObjectsExist checks
 // objects, and returns the URL each names. A narinfo it could not read is
 // left out, and its error returned.
@@ -528,8 +557,8 @@ func (s *Service) servedNars(ctx context.Context, keys []string) (map[string]str
 
 	g.SetLimit(s.S3Concurrency)
 
-	// The files read at once are bounded as the request body of the push
-	// is: each read takes from this what it may hold before it holds it.
+	// The decoders of the reads are bounded as the request body of the push
+	// is: a read takes narinfoWeight of its window before it decodes.
 	budget := semaphore.NewWeighted(MaxClosureRequestBody)
 
 	for _, key := range keys {
@@ -554,49 +583,34 @@ func (s *Service) servedNars(ctx context.Context, keys []string) (map[string]str
 	return served, errors.Join(errs...)
 }
 
+// s3Body remembers the first error reading an S3 object gave, so that an
+// error decoding it can be told from one reading it.
+type s3Body struct {
+	r   io.Reader
+	err error
+}
+
+func (b *s3Body) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && b.err == nil {
+		b.err = err
+	}
+
+	return n, err //nolint:wrapcheck // passes the reader's errors on
+}
+
 // servedNar returns the URL a narinfo in S3 names, or "" if S3 has no such
 // file, or it is larger than maxNarinfoSize as stored or decoded, as the
 // proxy refuses to decode it, cannot be decoded, or names no URL. Any other
-// S3 error fails the push. It holds the file as stored, at most the size S3
-// gives, and its decoded form, at most maxNarinfoSize+1 bytes, only once it
-// has taken both from budget.
+// S3 error fails the push. It parses the file as it streams it, so that it
+// holds two line buffers and, for a compressed file, a decoder for the
+// window the file asks for, whose weight it takes from budget first.
 func (s *Service) servedNar(ctx context.Context, budget *semaphore.Weighted, key string) (string, error) {
 	if err := s.S3RateLimiter.Wait(ctx); err != nil {
 		return "", fmt.Errorf("rate limiter: %w", err)
 	}
 
-	var (
-		info minio.ObjectInfo
-		raw  []byte
-	)
-
-	obj, err := s.MinioClient.GetObject(ctx, s.Bucket, key, minio.GetObjectOptions{})
-	if err == nil {
-		defer func() { _ = obj.Close() }()
-
-		info, err = obj.Stat()
-	}
-
-	compressed := strings.EqualFold(objectContentEncoding(&info), "zstd")
-
-	if err == nil {
-		stored := int64(maxNarinfoSize) + 1
-		if info.Size >= 0 && info.Size < stored {
-			stored = info.Size + 1
-		}
-
-		held := stored
-		if compressed {
-			held += maxNarinfoSize + 1
-		}
-
-		if err = budget.Acquire(ctx, held); err == nil {
-			defer budget.Release(held)
-
-			raw, err = io.ReadAll(io.LimitReader(obj, stored))
-		}
-	}
-
+	url, unreadable, err := s.parseNarinfo(ctx, budget, key)
 	if err != nil {
 		if isRateLimitError(err) {
 			s.S3RateLimiter.RecordThrottle()
@@ -613,43 +627,133 @@ func (s *Service) servedNar(ctx context.Context, budget *semaphore.Weighted, key
 
 	s.S3RateLimiter.RecordSuccess()
 
-	if len(raw) > maxNarinfoSize {
+	if unreadable {
 		return "", nil
 	}
 
-	plain := raw
+	return url, nil
+}
 
-	if compressed {
-		decoder, ok := zstdDecoderPool.Get().(*zstd.Decoder)
-		if !ok {
-			return "", errors.New("invalid decoder type from pool")
-		}
-
-		defer zstdDecoderPool.Put(decoder)
-
-		// The file is read whole, so an error here is the file's.
-		if decoder.Reset(bytes.NewReader(raw)) != nil {
-			return "", nil
-		}
-
-		defer func() { _ = decoder.Reset(nil) }()
-
-		if plain, err = io.ReadAll(io.LimitReader(decoder, maxNarinfoSize+1)); err != nil {
-			return "", nil
-		}
+// parseNarinfo returns the URL the narinfo key names, or unreadable if the
+// file is too large or does not decode, or the error S3 gave.
+func (s *Service) parseNarinfo(ctx context.Context, budget *semaphore.Weighted, key string) (string, bool, error) {
+	obj, err := s.MinioClient.GetObject(ctx, s.Bucket, key, minio.GetObjectOptions{})
+	if err != nil {
+		return "", false, err //nolint:wrapcheck // servedNar wraps it, after it reads its S3 code
 	}
 
-	if len(plain) > maxNarinfoSize {
-		return "", nil
+	defer func() { _ = obj.Close() }()
+
+	info, err := obj.Stat()
+	if err != nil {
+		return "", false, err //nolint:wrapcheck // servedNar wraps it, after it reads its S3 code
 	}
 
-	for line := range bytes.Lines(plain) {
-		if url, found := bytes.CutPrefix(bytes.TrimSpace(line), []byte("URL: ")); found {
-			return string(url), nil
+	if info.Size > maxNarinfoSize {
+		return "", true, nil
+	}
+
+	// minio checks the size Stat gave only before each read, so a read may
+	// pass it when S3 sends a longer file than it said, as an object without
+	// an ETag may change in between.
+	body := &s3Body{r: obj}
+	limit := &io.LimitedReader{R: body, N: maxNarinfoSize + 1}
+	stored := bufio.NewReaderSize(limit, narinfoLineSize)
+	plain := io.Reader(stored)
+
+	if strings.EqualFold(objectContentEncoding(&info), "zstd") {
+		window, unreadable := narinfoWindow(stored)
+
+		switch {
+		case body.err != nil:
+			return "", false, body.err
+		case unreadable:
+			return "", true, nil
+		}
+
+		held := narinfoWeight(window)
+		if err := budget.Acquire(ctx, held); err != nil {
+			return "", false, fmt.Errorf("narinfo budget: %w", err)
+		}
+
+		defer budget.Release(held)
+
+		decoder, err := zstd.NewReader(stored,
+			zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxWindow(window))
+		if err != nil {
+			return "", false, fmt.Errorf("zstd decoder: %w", err)
+		}
+
+		defer decoder.Close()
+
+		plain = decoder
+	}
+
+	decoded := &io.LimitedReader{R: plain, N: maxNarinfoSize + 1}
+
+	url, err := firstURL(bufio.NewReaderSize(decoded, narinfoLineSize))
+
+	switch {
+	case body.err != nil:
+		return "", false, body.err
+	case err != nil, limit.N == 0, decoded.N == 0:
+		return "", true, nil
+	}
+
+	return url, false, nil
+}
+
+// narinfoWindow returns the window the first zstd frame of r asks for, or
+// unreadable if r does not start with a frame header, skippable frames
+// included, or asks for a window larger than a narinfo. A later frame may
+// ask for no larger a window.
+func narinfoWindow(r *bufio.Reader) (uint64, bool) {
+	var header zstd.Header
+
+	peeked, _ := r.Peek(zstd.HeaderMaxSize)
+	if header.Decode(peeked) != nil || header.Skippable {
+		return 0, true
+	}
+
+	window := header.WindowSize
+	if header.SingleSegment {
+		window = header.FrameContentSize
+	}
+
+	window = max(window, zstd.MinWindowSize)
+
+	return window, window > maxNarinfoSize
+}
+
+// firstURL returns the URL the first URL line of r names, reading r to its
+// end. A URL line longer than its buffer names no object, so it returns "".
+func firstURL(r *bufio.Reader) (string, error) {
+	url, found, midLine := "", false, false
+
+	for {
+		line, err := r.ReadSlice('\n')
+
+		if !found && !midLine {
+			if rest, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("URL: ")); ok {
+				found = true
+
+				if !errors.Is(err, bufio.ErrBufferFull) {
+					url = string(rest)
+				}
+			}
+		}
+
+		switch {
+		case errors.Is(err, bufio.ErrBufferFull):
+			midLine = true
+		case errors.Is(err, io.EOF):
+			return url, nil
+		case err != nil:
+			return "", err //nolint:wrapcheck // the caller tells S3's errors from the file's
+		default:
+			midLine = false
 		}
 	}
-
-	return "", nil
 }
 
 // dropMissingFromS3 removes from present the keys S3 does not have.

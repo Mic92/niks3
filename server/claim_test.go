@@ -3,6 +3,8 @@ package server_test
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -716,7 +720,8 @@ func TestClaim_NarinfoReadErrorFailsThePush(t *testing.T) {
 
 	key, served := keptNarinfo(t, service, 0)
 	other, otherServed := keptNarinfo(t, service, 1)
-	putTestObject(t.Context(), t, service, key, []byte("StorePath: /nix/store/x\nURL: "+served+"\n"), minio.PutObjectOptions{})
+	putTestObject(t.Context(), t, service, key, zstdCompress(t, []byte("StorePath: /nix/store/x\nURL: "+served+"\n")),
+		minio.PutObjectOptions{ContentEncoding: "zstd"})
 	putTestObject(t.Context(), t, service, other, []byte("StorePath: /nix/store/y\nURL: "+otherServed+"\n"), minio.PutObjectOptions{})
 
 	service.MinioClient = interceptedS3Client(t, func(r *http.Request, next http.RoundTripper) (*http.Response, error) {
@@ -811,28 +816,33 @@ func TestClaim_ThrottledNarinfoReadIsAnsweredAsThrottled(t *testing.T) {
 	}
 }
 
-// firstReadWaits holds the first read of a body until release is closed,
-// and calls started before it waits.
-type firstReadWaits struct {
+// laterReadsWait lets through the first buffer of a body, which a narinfo
+// read fills for the zstd frame header before it takes from the budget, and
+// holds the read after it until release is closed, calling started first.
+type laterReadsWait struct {
 	io.ReadCloser
 
 	started func()
 	release <-chan struct{}
-	waited  bool
+	sent    int
+	held    bool
 }
 
-func (r *firstReadWaits) Read(p []byte) (int, error) {
-	if !r.waited {
-		r.waited = true
+func (r *laterReadsWait) Read(p []byte) (int, error) {
+	if !r.held && r.sent >= server.NarinfoLineSize {
+		r.held = true
 		r.started()
 		<-r.release
 	}
 
-	return r.ReadCloser.Read(p) //nolint:wrapcheck // test body
+	n, err := r.ReadCloser.Read(p)
+	r.sent += n
+
+	return n, err //nolint:wrapcheck // test body
 }
 
-// readsWaitingForBudget counts the goroutines of this process that wait to
-// read a narinfo file until what the files held at once allows it.
+// readsWaitingForBudget counts the goroutines of this process parked until
+// the budget of narinfo reads lets them read.
 func readsWaitingForBudget() int {
 	buf := make([]byte, 1<<20)
 
@@ -845,7 +855,9 @@ func readsWaitingForBudget() int {
 	waiting := 0
 
 	for g := range strings.SplitSeq(string(buf[:n]), "\n\n") {
-		if strings.Contains(g, "semaphore.(*Weighted).Acquire") && strings.Contains(g, "servedNar") {
+		header, _, _ := strings.Cut(g, "\n")
+		if strings.Contains(header, " [select") && strings.Contains(g, "semaphore.(*Weighted).Acquire") &&
+			strings.Contains(g, "parseNarinfo") {
 			waiting++
 		}
 	}
@@ -853,20 +865,34 @@ func readsWaitingForBudget() int {
 	return waiting
 }
 
-// A verifying push reads more compressed narinfo files than their decoded
-// forms, at their bound, can be held at once. It never reads all at once:
-// some wait until others are done.
-func TestClaim_NarinfoReadsWaitForEachOther(t *testing.T) { //nolint:paralleltest // counts the goroutines of the process
+// paddedNarinfo is a narinfo naming url, with a line of random hex so that
+// its file, compressed, takes S3 more than one read to send.
+func paddedNarinfo(t *testing.T, url string) []byte {
+	t.Helper()
+
+	padding := make([]byte, 32<<10)
+	_, err := rand.Read(padding)
+	ok(t, err)
+
+	return []byte("StorePath: /nix/store/x\nURL: " + url + "\nPadding: " + hex.EncodeToString(padding) + "\n")
+}
+
+// narinfoReads makes a verifying push read n compressed narinfo files that
+// encode makes, holds each read once it took from the budget, and returns
+// how many were read at once and how many waited for the budget, once all n
+// are one or the other.
+func narinfoReads(t *testing.T, n int, encode func(plain []byte) []byte) (int, int) {
+	t.Helper()
+
 	service := claimService(t)
 	defer service.Close()
 
-	n := server.MaxClosureRequestBody/(server.MaxNarinfoSize+1) + 1
+	service.S3Concurrency = n
 	narinfos := make(map[string]bool, n)
 
 	for out := range n {
 		key, served := keptNarinfo(t, service, out)
-		putTestObject(t.Context(), t, service, key, zstdCompress(t, []byte("StorePath: /nix/store/x\nURL: "+served+"\n")),
-			minio.PutObjectOptions{ContentEncoding: "zstd"})
+		putTestObject(t.Context(), t, service, key, encode(paddedNarinfo(t, served)), minio.PutObjectOptions{ContentEncoding: "zstd"})
 		narinfos[key] = true
 	}
 
@@ -888,7 +914,7 @@ func TestClaim_NarinfoReadsWaitForEachOther(t *testing.T) { //nolint:paralleltes
 
 		key := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
 		if err == nil && r.Method == http.MethodGet && narinfos[key] {
-			resp.Body = &firstReadWaits{ReadCloser: resp.Body, started: started, release: release}
+			resp.Body = &laterReadsWait{ReadCloser: resp.Body, started: started, release: release}
 		}
 
 		return resp, err //nolint:wrapcheck // test transport
@@ -899,37 +925,73 @@ func TestClaim_NarinfoReadsWaitForEachOther(t *testing.T) { //nolint:paralleltes
 
 	go func() { done <- sendPush(t.Context(), service, body) }()
 
-	var rr *httptest.ResponseRecorder
-
-	for rr == nil {
+	for {
 		mu.Lock()
 		r := reading
 		mu.Unlock()
 
-		if r == n {
-			t.Errorf("a verifying push read all %d narinfo files at once", n)
+		w := readsWaitingForBudget()
+		if r == n || (w > 0 && r+w == n) {
+			close(release)
+			pushAnswer(t, <-done)
 
-			break
-		}
-
-		if r > 0 && r+readsWaitingForBudget() == n {
-			break
+			return r, w
 		}
 
 		select {
-		case rr = <-done:
+		case rr := <-done:
+			close(release)
+			pushAnswer(t, rr)
+			t.Fatalf("the push ended with %d narinfo files read at once and %d waiting, of %d", r, w, n)
 		default:
 			runtime.Gosched()
 		}
 	}
+}
 
-	close(release)
+// A verifying push reads narinfo files the client writes, whose frames ask
+// for a window the size of the file. They do not wait for each other.
+func TestClaim_SmallNarinfoReadsDoNotWait(t *testing.T) { //nolint:paralleltest // counts the goroutines of the process
+	n := 8
 
-	if rr == nil {
-		rr = <-done
+	if reading, waiting := narinfoReads(t, n, func(plain []byte) []byte { return zstdCompress(t, plain) }); waiting != 0 {
+		t.Errorf("a verifying push read %d of %d small narinfo files at once, the others waited", reading, n)
+	}
+}
+
+// A verifying push reads narinfo files whose frames ask for the largest
+// window, more than the budget holds the decoders of. Some wait. A decoder
+// holds at least the window and three blocks; where it decodes sequences in
+// two passes (arm64, for windows of 1 MiB and more) also as many sequences
+// as a block header may state, three ints each. The push charges them on
+// every platform, so the test counts them too.
+func TestClaim_WideWindowNarinfoReadsWait(t *testing.T) { //nolint:paralleltest // counts the goroutines of the process
+	n := server.MaxClosureRequestBody/(server.MaxNarinfoSize+3*128<<10+(0x7f00+0xffff)*3*8) + 1
+
+	encode := func(plain []byte) []byte {
+		var file bytes.Buffer
+
+		encoder, err := zstd.NewWriter(&file, zstd.WithWindowSize(server.MaxNarinfoSize))
+		ok(t, err)
+		_, err = encoder.Write(plain)
+		ok(t, err)
+		// Flushed before Close, the frame states its window, not its size.
+		ok(t, encoder.Flush())
+		ok(t, encoder.Close())
+
+		var header zstd.Header
+		ok(t, header.Decode(file.Bytes()))
+
+		if header.SingleSegment || header.WindowSize != server.MaxNarinfoSize {
+			t.Fatalf("the test file asks for a window of %d, not %d", header.WindowSize, server.MaxNarinfoSize)
+		}
+
+		return file.Bytes()
 	}
 
-	pushAnswer(t, rr)
+	if reading, _ := narinfoReads(t, n, encode); reading == n {
+		t.Errorf("a verifying push read all %d narinfo files asking for a %d byte window at once", n, server.MaxNarinfoSize)
+	}
 }
 
 // A narinfo file decodes to more than the proxy serves. A verifying push
@@ -954,6 +1016,109 @@ func TestClaim_OversizedNarinfoIsStale(t *testing.T) {
 
 	if _, pending := verifyingPush(t, service, newBuild(1, 3, 1)).PendingObjects[key]; !pending {
 		t.Errorf("narinfo %s decodes to more than %d bytes and is not to be uploaded again", key, server.MaxNarinfoSize)
+	}
+}
+
+// The second frame of a narinfo file asks for a wider window than the
+// first, whose window a verifying push took from the budget. The push asks
+// for the narinfo again, though that frame names a NAR S3 has.
+func TestClaim_WiderLaterFrameIsStale(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	key, served := keptNarinfo(t, service, 0)
+
+	var file bytes.Buffer
+
+	_, err := file.Write(zstdCompress(t, []byte("StorePath: /nix/store/x\n")))
+	ok(t, err)
+
+	encoder, err := zstd.NewWriter(&file, zstd.WithWindowSize(server.MaxNarinfoSize))
+	ok(t, err)
+	_, err = encoder.Write([]byte("URL: " + served + "\n"))
+	ok(t, err)
+	ok(t, encoder.Flush())
+	ok(t, encoder.Close())
+
+	putTestObject(t.Context(), t, service, key, file.Bytes(), minio.PutObjectOptions{ContentEncoding: "zstd"})
+
+	if _, pending := verifyingPush(t, service, newBuild(1, 3, 1)).PendingObjects[key]; !pending {
+		t.Errorf("narinfo %s has a frame wider than its first and is not to be uploaded again", key)
+	}
+}
+
+// A narinfo file starts with a skippable frame, whose window narinfoWindow
+// does not know. A verifying push asks for it again, though the frame after
+// it names a NAR S3 has.
+func TestClaim_SkippableFrameIsStale(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	key, served := keptNarinfo(t, service, 0)
+
+	// Magic 0x184D2A50 and 4 bytes of user data (RFC 8878, 3.1.2).
+	skippable := []byte{0x50, 0x2a, 0x4d, 0x18, 4, 0, 0, 0, 0, 0, 0, 0}
+	file := slices.Concat(skippable, zstdCompress(t, []byte("URL: "+served+"\n")))
+	putTestObject(t.Context(), t, service, key, file, minio.PutObjectOptions{ContentEncoding: "zstd"})
+
+	if _, pending := verifyingPush(t, service, newBuild(1, 3, 1)).PendingObjects[key]; !pending {
+		t.Errorf("narinfo %s starts with a skippable frame and is not to be uploaded again", key)
+	}
+}
+
+// S3 gives a narinfo file's size as what the proxy serves, and no ETag, so
+// its file may change before it is read; then it sends a longer file. Its
+// first frame ends one byte past that size and decodes to less. A verifying
+// push asks for the narinfo again, though it names a NAR S3 has.
+func TestClaim_NarinfoLongerThanItsSizeIsStale(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	key, served := keptNarinfo(t, service, 0)
+
+	// Magic, a frame with no size or checksum, and a 128 KiB window, then
+	// raw blocks (RFC 8878, 3.1.1).
+	frame := []byte{0x28, 0xb5, 0x2f, 0xfd, 0, 7 << 3}
+	data := append([]byte("URL: "+served+"\n"), bytes.Repeat([]byte("x"), server.MaxNarinfoSize)...)
+
+	for len(frame) < server.MaxNarinfoSize+1 {
+		n := min(128<<10, server.MaxNarinfoSize+1-len(frame)-3)
+
+		header := n << 3
+		if len(frame)+3+n == server.MaxNarinfoSize+1 {
+			header |= 1
+		}
+
+		frame = append(frame, byte(header), byte(header>>8), byte(header>>16)) //nolint:gosec // a block header, 3 bytes
+		frame = append(frame, data[:n]...)
+		data = data[n:]
+	}
+
+	putTestObject(t.Context(), t, service, key, slices.Concat(frame, zstdCompress(t, []byte("x"))),
+		minio.PutObjectOptions{ContentEncoding: "zstd"})
+
+	service.MinioClient = interceptedS3Client(t, func(r *http.Request, next http.RoundTripper) (*http.Response, error) {
+		resp, err := next.RoundTrip(r)
+		if err == nil && strings.HasSuffix(r.URL.Path, "/"+key) {
+			resp.Header.Del("ETag")
+
+			if r.Method == http.MethodHead {
+				resp.Header.Set("Content-Length", strconv.Itoa(server.MaxNarinfoSize))
+				resp.ContentLength = server.MaxNarinfoSize
+			}
+		}
+
+		return resp, err //nolint:wrapcheck // test transport
+	})
+
+	if _, pending := verifyingPush(t, service, newBuild(1, 3, 1)).PendingObjects[key]; !pending {
+		t.Errorf("narinfo %s is longer than %d bytes as read and is not to be uploaded again", key, server.MaxNarinfoSize)
 	}
 }
 
