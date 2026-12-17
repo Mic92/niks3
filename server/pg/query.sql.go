@@ -413,6 +413,47 @@ func (q *Queries) GetObjectStats(ctx context.Context) (GetObjectStatsRow, error)
 	return i, err
 }
 
+const getObjectVersions = `-- name: GetObjectVersions :many
+SELECT o.key, o.xmin::text AS version
+FROM objects AS o
+WHERE o.key = any($1::varchar [])
+  AND NOT EXISTS (
+      SELECT 1 FROM pending_objects AS po
+      WHERE po.key = o.key AND po.pending_closure_id <> $2::bigint
+  )
+`
+
+type GetObjectVersionsParams struct {
+	Keys   []string `json:"keys"`
+	PushID int64    `json:"push_id"`
+}
+
+type GetObjectVersionsRow struct {
+	Key     string `json:"key"`
+	Version string `json:"version"`
+}
+
+// The row version of each object no other push holds a pending row for.
+func (q *Queries) GetObjectVersions(ctx context.Context, arg GetObjectVersionsParams) ([]GetObjectVersionsRow, error) {
+	rows, err := q.db.Query(ctx, getObjectVersions, arg.Keys, arg.PushID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []GetObjectVersionsRow
+	for rows.Next() {
+		var i GetObjectVersionsRow
+		if err := rows.Scan(&i.Key, &i.Version); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const getOldMultipartUploads = `-- name: GetOldMultipartUploads :many
 SELECT upload_id, object_key, pending_closure_id
 FROM multipart_uploads mu
@@ -673,6 +714,77 @@ func (q *Queries) LockOldClosures(ctx context.Context, updatedAt pgtype.Timestam
 	return items, nil
 }
 
+const markLostObjects = `-- name: MarkLostObjects :exec
+WITH t AS (
+    SELECT *
+    FROM jsonb_to_recordset($1::jsonb) AS t (key varchar, refs varchar [], unref varchar [], version text)
+),
+-- The given keys other pushes hold, refer to or have as roots: each table
+-- is scanned once and joined, not scanned again for each row.
+needed AS (
+    SELECT po.key
+    FROM pending_objects AS po
+    WHERE po.pending_closure_id <> $2::bigint AND po.key IN (SELECT t.key FROM t)
+    UNION
+    SELECT r.key
+    FROM pending_objects AS po, unnest(po.refs) AS r (key)
+    WHERE po.pending_closure_id <> $2::bigint AND r.key IN (SELECT t.key FROM t)
+    UNION
+    SELECT r.key
+    FROM pending_closures AS pc, unnest(pc.roots || pc.key) AS r (key)
+    WHERE pc.id <> $2::bigint AND r.key IN (SELECT t.key FROM t)
+),
+lost AS (
+    SELECT
+        o.key,
+        t.unref,
+        t.version,
+        (t.refs IS NULL OR o.refs = t.refs) AND needed.key IS NULL AS free
+    FROM objects AS o
+    INNER JOIN t ON t.key = o.key
+    LEFT JOIN needed ON needed.key = o.key
+    WHERE o.deleted_at IS NULL
+    ORDER BY o.key COLLATE "C"
+    FOR NO KEY UPDATE OF o
+)
+
+UPDATE objects AS o
+SET
+    refs = CASE
+        WHEN lost.free AND lost.unref IS NOT NULL AND o.xmin::text = lost.version
+            THEN ARRAY(SELECT r FROM unnest(o.refs) AS r WHERE NOT r = any(lost.unref))
+        ELSE o.refs
+    END,
+    deleted_at = CASE WHEN lost.free AND lost.unref IS NULL THEN timezone('UTC', now()) ELSE o.deleted_at END,
+    first_deleted_at = CASE WHEN lost.free AND lost.unref IS NULL THEN timezone('UTC', now()) ELSE o.first_deleted_at END
+FROM lost
+WHERE o.key = lost.key
+`
+
+type MarkLostObjectsParams struct {
+	Objects []byte `json:"objects"`
+	PushID  int64  `json:"push_id"`
+}
+
+// Tombstones the objects a verifying push asks to upload again, as S3 lost
+// them or a NAR they refer to, so that any push counts them as absent and
+// uploads them again. An object given with refs
+// is tombstoned only while its row still has them: another push may have
+// uploaded and committed it since they were read. One committed again with
+// the same refs is tombstoned all the same. A row for which another push
+// holds a pending row is left: that push may commit it without an upload.
+// So is one it refers to or has as a root, as the mark leaves it: its
+// commit needs it live. A row that is left is written all the same, as the
+// push may upload its file: a push that read its version earlier sees that.
+// An object given with unref is a narinfo the push leaves live. It loses
+// those refs, under the same conditions, and only while its row is the
+// version given. A row that is tombstoned already is left with its marks.
+// Rows are locked in byte order, as in commit_pending_closure.
+func (q *Queries) MarkLostObjects(ctx context.Context, arg MarkLostObjectsParams) error {
+	_, err := q.db.Exec(ctx, markLostObjects, arg.Objects, arg.PushID)
+	return err
+}
+
 const markStaleObjects = `-- name: MarkStaleObjects :execrows
 WITH RECURSIVE ct AS (
     SELECT timezone('UTC', now()) AS now
@@ -715,7 +827,9 @@ stale_objects AS (
 )
 UPDATE objects
 SET
-    deleted_at = ct.now,
+    -- A verifying push may have tombstoned the row after this statement
+    -- began: deleted_at never falls before first_deleted_at.
+    deleted_at = GREATEST(ct.now, first_deleted_at),
     first_deleted_at = COALESCE(first_deleted_at, ct.now)
 FROM stale_objects, ct
 WHERE objects.key = stale_objects.key
@@ -819,11 +933,16 @@ SELECT
 FROM pending_objects AS po
 WHERE po.key = $1::varchar AND po.pending_closure_id = $2::bigint
 ON CONFLICT (key) DO UPDATE SET
-    refs = (
-        SELECT ARRAY(
-            SELECT DISTINCT unnest(objects.refs || excluded.refs)
+    -- As in commit_pending_closure: a tombstoned object was uploaded again
+    -- and gets the new references, with its old ones but NARs.
+    refs = CASE
+        WHEN objects.deleted_at IS NOT NULL THEN ARRAY(
+            SELECT DISTINCT r
+            FROM unnest(objects.refs || excluded.refs) AS r
+            WHERE r NOT LIKE 'nar/%' OR r = any(excluded.refs)
         )
-    ),
+        ELSE ARRAY(SELECT DISTINCT unnest(objects.refs || excluded.refs))
+    END,
     size = coalesce(objects.size, excluded.size),
     deleted_at = NULL,
     first_deleted_at = NULL

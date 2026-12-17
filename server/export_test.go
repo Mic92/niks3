@@ -29,6 +29,9 @@ func DeleteClosuresBefore(ctx context.Context, service *Service, cutoff time.Tim
 	return deleteClosuresBefore(ctx, service.Pool, cutoff)
 }
 
+// NarinfoLineSize exposes the size of the buffers a narinfo read holds.
+const NarinfoLineSize = narinfoLineSize
+
 // GCAdvisoryLockKey exposes the GC advisory lock key to tests.
 const GCAdvisoryLockKey = gcAdvisoryLockKey
 

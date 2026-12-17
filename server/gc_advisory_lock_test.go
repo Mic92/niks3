@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,8 +11,44 @@ import (
 
 	"github.com/Mic92/niks3/api"
 	"github.com/Mic92/niks3/server"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// unlockHook runs before the service frees an advisory lock.
+type unlockHook func()
+
+func (h unlockHook) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(data.SQL, "pg_advisory_unlock") {
+		h()
+	}
+
+	return ctx
+}
+
+func (unlockHook) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// A run is reported finished only once it has freed the lock, so a run
+// started on that report takes the lock.
+func TestGCReportsFinishedAfterFreeingLock(t *testing.T) {
+	t.Parallel()
+
+	service := createTestService(t)
+	defer service.Close()
+
+	atUnlock := make(chan api.GCTaskState, 1)
+
+	traceQueries(t, service, unlockHook(func() {
+		status, _ := service.GCTasks.Get()
+		atUnlock <- status.State
+	}))
+
+	collectGarbage(t, service)
+
+	if state := <-atUnlock; state != api.GCTaskStateRunning {
+		t.Errorf("the run was reported %s before it freed the GC lock", state)
+	}
+}
 
 // TestGCAdvisoryLockBlocksConcurrentRun checks GC fails fast when another
 // instance already holds the advisory lock.

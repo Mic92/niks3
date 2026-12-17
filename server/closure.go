@@ -208,15 +208,30 @@ func (s *Service) runGarbageCollection(task *gcTask, age, pendingAge time.Durati
 		return
 	}
 
-	defer release()
+	// Report the run finished only once the lock is free: a run started on
+	// that report would otherwise find the lock held and fail.
+	err = func() error {
+		defer release()
 
+		return s.collectGarbageLocked(ctx, task, stats, age, pendingAge, force)
+	}()
+	if err != nil {
+		task.fail(*stats, err.Error())
+
+		return
+	}
+
+	task.succeed(*stats)
+}
+
+func (s *Service) collectGarbageLocked(
+	ctx context.Context, task *gcTask, stats *api.GCStats, age, pendingAge time.Duration, force bool,
+) error {
 	task.setPhase(api.GCTaskPhaseCleanupPendingUploads)
 
 	failedUploadsCount, err := s.cleanupPendingClosures(ctx, pendingAge)
 	if err != nil {
-		task.fail(*stats, "failed to cleanup pending closures: "+err.Error())
-
-		return
+		return fmt.Errorf("failed to cleanup pending closures: %w", err)
 	}
 
 	stats.FailedUploadsDeleted = failedUploadsCount
@@ -226,9 +241,7 @@ func (s *Service) runGarbageCollection(task *gcTask, age, pendingAge time.Durati
 
 	oldClosuresCount, err := deleteClosuresBefore(ctx, s.Pool, time.Now().UTC().Add(-age))
 	if err != nil {
-		task.fail(*stats, "failed to cleanup old closures: "+err.Error())
-
-		return
+		return fmt.Errorf("failed to cleanup old closures: %w", err)
 	}
 
 	stats.OldClosuresDeleted = oldClosuresCount
@@ -265,9 +278,7 @@ func (s *Service) runGarbageCollection(task *gcTask, age, pendingAge time.Durati
 	}
 
 	if err != nil {
-		task.fail(*stats, "failed to cleanup orphan objects: "+err.Error())
-
-		return
+		return fmt.Errorf("failed to cleanup orphan objects: %w", err)
 	}
 
 	slog.Info(
@@ -282,7 +293,7 @@ func (s *Service) runGarbageCollection(task *gcTask, age, pendingAge time.Durati
 	task.setPhase(api.GCTaskPhaseVacuumTables)
 	s.vacuumGCTables(ctx)
 
-	task.succeed(*stats)
+	return nil
 }
 
 // GCStatusHandler handles GET /api/gc/status. Behind a load balancer a poll can

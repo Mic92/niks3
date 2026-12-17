@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"strings"
@@ -67,5 +68,109 @@ func TestConcurrentCommitsSharingObjectsDoNotDeadlock(t *testing.T) {
 		if err != nil {
 			t.Errorf("concurrent commit failed: %v", err)
 		}
+	}
+}
+
+// A verifying push tombstones the objects S3 lost in byte order, as a commit
+// locks them, so the two cannot deadlock. The rows lie in the table, and are
+// given, last key first. While another transaction holds the last key, the
+// tombstoning waits for it with every lower key locked.
+func TestLostMarksLockInByteOrder(t *testing.T) {
+	t.Parallel()
+
+	service := createTestService(t)
+	defer service.Close()
+
+	ctx := t.Context()
+
+	const letters = "gfdcba"
+
+	keys := make([]string, 0, len(letters))
+	lost := make([]map[string]string, 0, len(letters))
+
+	for _, c := range letters {
+		key := "nar/" + strings.Repeat(string(c), 52) + ".nar.zst"
+		keys = append(keys, key)
+		lost = append(lost, map[string]string{"key": key})
+
+		_, err := service.Pool.Exec(ctx, `INSERT INTO objects (key, refs) VALUES ($1, '{}')`, key)
+		ok(t, err)
+	}
+
+	encoded, err := json.Marshal(lost)
+	ok(t, err)
+
+	holder, err := service.Pool.Begin(ctx)
+	ok(t, err)
+
+	defer func() { _ = holder.Rollback(ctx) }()
+
+	last := keys[0]
+
+	_, err = holder.Exec(ctx, `SELECT 1 FROM objects WHERE key = $1 FOR UPDATE`, last)
+	ok(t, err)
+
+	done := make(chan error, 1)
+
+	go func() { done <- pg.New(service.Pool).MarkLostObjects(ctx, pg.MarkLostObjectsParams{Objects: encoded}) }()
+
+	waitForLockWaiter(t, service)
+
+	for _, lower := range keys[1:] {
+		probe, err := service.Pool.Begin(ctx)
+		ok(t, err)
+
+		_, err = probe.Exec(ctx, `SELECT 1 FROM objects WHERE key = $1 FOR UPDATE NOWAIT`, lower)
+		_ = probe.Rollback(ctx)
+
+		if err == nil {
+			t.Errorf("tombstoning waits for %s without holding %s", last, lower)
+		}
+	}
+
+	ok(t, holder.Rollback(ctx))
+	ok(t, <-done)
+}
+
+// A verifying push read a row with one set of refs. While the tombstoning
+// waits for that row, another transaction gives it other refs and commits.
+// The row no longer has the refs the push read, so it stays live.
+func TestLostMarksCheckRefsAfterTheyWaited(t *testing.T) {
+	t.Parallel()
+
+	service := createTestService(t)
+	defer service.Close()
+
+	ctx := t.Context()
+
+	key := strings.Repeat("a", 32) + ".narinfo"
+	readNar := "nar/" + strings.Repeat("1", 52) + ".nar.zst"
+	laterNar := "nar/" + strings.Repeat("2", 52) + ".nar.zst"
+
+	_, err := service.Pool.Exec(ctx, `INSERT INTO objects (key, refs) VALUES ($1, $2)`, key, []string{readNar})
+	ok(t, err)
+
+	encoded, err := json.Marshal([]map[string]any{{"key": key, "refs": []string{readNar}}})
+	ok(t, err)
+
+	holder, err := service.Pool.Begin(ctx)
+	ok(t, err)
+
+	defer func() { _ = holder.Rollback(ctx) }()
+
+	_, err = holder.Exec(ctx, `UPDATE objects SET refs = $2 WHERE key = $1`, key, []string{laterNar})
+	ok(t, err)
+
+	done := make(chan error, 1)
+
+	go func() { done <- pg.New(service.Pool).MarkLostObjects(ctx, pg.MarkLostObjectsParams{Objects: encoded}) }()
+
+	waitForLockWaiter(t, service)
+
+	ok(t, holder.Commit(ctx))
+	ok(t, <-done)
+
+	if n := countRows(t, service, `SELECT count(*) FROM objects WHERE key = $1 AND deleted_at IS NULL`, key); n != 1 {
+		t.Errorf("row %s got other refs while the tombstoning waited for it, and was tombstoned all the same", key)
 	}
 }
