@@ -581,13 +581,14 @@ func TestClaim_ReplacedNarinfoKeepsTheLog(t *testing.T) {
 	}
 }
 
-// keptNarinfo adds a narinfo row that refers to a NAR S3 lost, that of
-// build 1/1, and to one S3 has, which its file is to name. It returns the
-// narinfo key and that NAR.
-func keptNarinfo(t *testing.T, service *server.Service) (string, string) {
+// keptNarinfo adds a narinfo row for output out of derivation 1 that refers
+// to a NAR S3 lost, that of build 1/1, and to one S3 has, which its file is
+// to name. It returns the narinfo key and that NAR.
+func keptNarinfo(t *testing.T, service *server.Service, out int) (string, string) {
 	t.Helper()
 
-	key, gone, served := newBuild(1, 1, 1).keys()[0], newBuild(1, 1, 1).nars[0], newBuild(1, 2, 1).nars[0]
+	lost, kept := newBuild(1, 1, out+1), newBuild(1, 2, out+1)
+	key, gone, served := lost.keys()[out], lost.nars[out], kept.nars[out]
 
 	_, err := service.Pool.Exec(t.Context(), `INSERT INTO objects (key, refs) VALUES ($1, $2), ($3, '{}'), ($4, '{}')`,
 		key, []string{gone, served}, gone, served)
@@ -599,18 +600,45 @@ func keptNarinfo(t *testing.T, service *server.Service) (string, string) {
 
 // A narinfo row refers to a NAR S3 lost, and to the NAR its file in S3
 // names, which S3 still has. A verifying push leaves the narinfo, and drops
-// the lost NAR from its refs, so that a later one reads neither again.
+// the lost NAR from its refs, so that a later one reads neither again. No
+// push reads S3 while it holds the recording lock.
 func TestClaim_NarinfoNamingAKeptNarIsLeft(t *testing.T) {
 	t.Parallel()
 
 	service := claimService(t)
 	defer service.Close()
 
-	key, served := keptNarinfo(t, service)
+	key, served := keptNarinfo(t, service, 0)
+	gone := newBuild(1, 1, 1).nars[0]
 	putTestObject(t.Context(), t, service, key, zstdCompress(t, []byte("StorePath: /nix/store/x\nURL: "+served+"\n")),
 		minio.PutObjectOptions{ContentEncoding: "zstd"})
 
+	var locked, later atomic.Bool
+
+	var underLock, reads atomic.Int32
+
+	beforeS3Request(t, service, func(r *http.Request) {
+		if locked.Load() && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/"+key) {
+			underLock.Add(1)
+		}
+
+		if later.Load() && ((r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/"+key)) || strings.HasSuffix(r.URL.Path, "/"+gone)) {
+			reads.Add(1)
+		}
+	})
+	beforeQuery(t, service, "AwaitRecordingPushes", func() {
+		if later.Load() {
+			t.Error("a later verifying push waited for recording pushes")
+		}
+
+		locked.Store(true)
+	})
+
 	resp := verifyingPush(t, service, newBuild(1, 3, 1))
+
+	if n := underLock.Load(); n != 0 {
+		t.Errorf("a verifying push read narinfo %s %d times while it held the recording lock", key, n)
+	}
 
 	if _, pending := resp.PendingObjects[key]; pending {
 		t.Errorf("narinfo %s is to be uploaded again, though its file names %s, which S3 has", key, served)
@@ -620,18 +648,8 @@ func TestClaim_NarinfoNamingAKeptNarIsLeft(t *testing.T) {
 		t.Errorf("narinfo %s was tombstoned, though its file names %s, which S3 has", key, served)
 	}
 
-	gone := newBuild(1, 1, 1).nars[0]
-
-	var reads atomic.Int32
-
-	beforeS3Request(t, service, func(r *http.Request) {
-		if (r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/"+key)) || strings.HasSuffix(r.URL.Path, "/"+gone) {
-			reads.Add(1)
-		}
-	})
-	beforeQuery(t, service, "AwaitRecordingPushes", func() {
-		t.Error("a later verifying push waited for recording pushes")
-	})
+	locked.Store(false)
+	later.Store(true)
 
 	verifyingPush(t, service, newBuild(1, 4, 1))
 
@@ -640,16 +658,65 @@ func TestClaim_NarinfoNamingAKeptNarIsLeft(t *testing.T) {
 	}
 }
 
-// S3 fails while a verifying push reads a narinfo file. The push fails, as
-// it does when S3 fails a check, and the narinfo stays live.
+// A verifying push keeps a narinfo whose file names a NAR S3 has. Before it
+// marks, S3 loses that NAR too, and a verifying push of the build whose NAR
+// the first push found lost uploads the narinfo again and commits. The file
+// now names that NAR, so the narinfo keeps it in its refs.
+func TestClaim_NarinfoUploadedMeanwhileKeepsItsNar(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	lost := newBuild(1, 1, 1)
+	key, served := keptNarinfo(t, service, 0)
+	putTestObject(t.Context(), t, service, key, []byte("StorePath: /nix/store/x\nURL: "+served+"\n"), minio.PutObjectOptions{})
+
+	fired := false
+
+	beforeQuery(t, service, "AwaitRecordingPushes", func() {
+		if fired {
+			return
+		}
+
+		fired = true
+
+		ok(t, service.MinioClient.RemoveObject(t.Context(), service.Bucket, served, minio.RemoveObjectOptions{}))
+
+		resp := verifyingPush(t, service, lost)
+		if _, pending := resp.PendingObjects[key]; !pending {
+			t.Errorf("narinfo %s, whose file names %s, which S3 lost, is not to be uploaded again", key, served)
+		}
+
+		putTestObject(t.Context(), t, service, key, []byte("StorePath: /nix/store/x\nURL: "+lost.nars[0]+"\n"), minio.PutObjectOptions{})
+		putObject(t, service, lost.nars[0])
+		completePush(t, service, resp.ID)
+	})
+
+	verifyingPush(t, service, newBuild(1, 3, 1))
+
+	if !fired {
+		t.Fatal("the verifying push did not wait for recording pushes")
+	}
+
+	if n := countRows(t, service, `SELECT count(*) FROM objects WHERE key = $1 AND $2 = any(refs)`, key, lost.nars[0]); n != 1 {
+		t.Errorf("narinfo %s no longer refers to %s, which its file names", key, lost.nars[0])
+	}
+}
+
+// S3 fails while a verifying push reads one of two narinfo files. The push
+// fails, as it does when S3 fails a check, and that narinfo stays live. The
+// other one is marked all the same, so the next push need not read it.
 func TestClaim_NarinfoReadErrorFailsThePush(t *testing.T) {
 	t.Parallel()
 
 	service := claimService(t)
 	defer service.Close()
 
-	key, served := keptNarinfo(t, service)
+	key, served := keptNarinfo(t, service, 0)
+	other, otherServed := keptNarinfo(t, service, 1)
 	putTestObject(t.Context(), t, service, key, []byte("StorePath: /nix/store/x\nURL: "+served+"\n"), minio.PutObjectOptions{})
+	putTestObject(t.Context(), t, service, other, []byte("StorePath: /nix/store/y\nURL: "+otherServed+"\n"), minio.PutObjectOptions{})
 
 	service.MinioClient = interceptedS3Client(t, func(r *http.Request, next http.RoundTripper) (*http.Response, error) {
 		resp, err := next.RoundTrip(r)
@@ -663,12 +730,16 @@ func TestClaim_NarinfoReadErrorFailsThePush(t *testing.T) {
 		return resp, err //nolint:wrapcheck // test transport
 	})
 
-	if rr := sendPush(t.Context(), service, verifyingPushBody(t, newBuild(1, 3, 1))); rr.Code == http.StatusOK {
+	if rr := sendPush(t.Context(), service, verifyingPushBody(t, newBuild(1, 3, 2))); rr.Code == http.StatusOK {
 		t.Errorf("a verifying push succeeded though S3 failed while it read narinfo %s", key)
 	}
 
 	if n := countRows(t, service, `SELECT count(*) FROM objects WHERE key = $1 AND deleted_at IS NULL`, key); n != 1 {
 		t.Errorf("narinfo %s was tombstoned, though S3 failed while it was read", key)
+	}
+
+	if n := countRows(t, service, `SELECT cardinality(refs) FROM objects WHERE key = $1`, other); n != 1 {
+		t.Errorf("narinfo %s has %d refs, though the push read its file and found one of its NARs lost", other, n)
 	}
 }
 
@@ -680,7 +751,7 @@ func TestClaim_OversizedNarinfoIsStale(t *testing.T) {
 	service := claimService(t)
 	defer service.Close()
 
-	key, served := keptNarinfo(t, service)
+	key, served := keptNarinfo(t, service, 0)
 
 	// Written as a stream, so the frame does not state its size.
 	var file bytes.Buffer

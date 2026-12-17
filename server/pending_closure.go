@@ -282,13 +282,19 @@ func (s *Service) objectsToUpload(
 			return nil, err
 		}
 
-		lostNars, kept, err := s.dropStaleNarinfos(ctx, present, existingObjects, objectsMap)
+		check, err := s.dropStaleNarinfos(ctx, pool, pushID, present, existingObjects, objectsMap)
 		if err != nil {
 			return nil, err
 		}
 
-		if err := s.markLost(ctx, pool, pushID, existingObjects, present, lostNars, kept); err != nil {
+		// What was decided is marked even when a narinfo could not be read,
+		// so that the next push reads only that one again.
+		if err := markLost(ctx, pool, pushID, existingObjects, present, check); err != nil {
 			return nil, err
+		}
+
+		if check.unread != nil {
+			return nil, check.unread
 		}
 	}
 
@@ -322,39 +328,48 @@ func (s *Service) objectsToUpload(
 // that records later reads the tombstone. A pending row a claim adds for a
 // claimed NAR is not recorded under that lock.
 //
-// A kept narinfo, whose file names a NAR S3 has, loses the NARs S3 lost
-// from its refs, so that no later push checks them again. Its file is read
-// again under the lock: any push that could upload it since holds a pending
-// row for it, and the row is then left.
-func (s *Service) markLost(
+// A kept narinfo loses the NARs S3 lost from its refs, so that no later
+// push checks them again, but only if its row is still the version read
+// before its file. A push that uploads the file afterwards held a pending
+// row for it then, so no version was read, or recorded one later: the mark
+// of that push writes every row it asks to upload and leaves live.
+func markLost(
 	ctx context.Context,
 	pool *pgxpool.Pool,
 	pushID int64,
 	existingObjects []pg.GetExistingObjectsRow,
 	present map[string]bool,
-	lostNars []string,
-	kept map[string]string,
+	check narinfoCheck,
 ) error {
 	type object struct {
-		Key   string   `json:"key"`
-		Refs  []string `json:"refs"`
-		Unref []string `json:"unref,omitempty"`
+		Key     string   `json:"key"`
+		Refs    []string `json:"refs"`
+		Unref   []string `json:"unref,omitempty"`
+		Version string   `json:"version,omitempty"`
 	}
 
-	lost := make([]object, 0, len(lostNars))
+	lost := make([]object, 0, len(check.lostNars))
 
 	for _, obj := range existingObjects {
-		if !obj.DeletedAt.Valid && !present[obj.Key] {
+		if version, ok := check.kept[obj.Key]; ok {
+			unref := slices.DeleteFunc(slices.Clone(obj.Refs), func(ref string) bool { return !slices.Contains(check.lostNars, ref) })
+			lost = append(lost, object{Key: obj.Key, Refs: obj.Refs, Unref: unref, Version: version})
+		} else if !obj.DeletedAt.Valid && !present[obj.Key] {
 			lost = append(lost, object{Key: obj.Key, Refs: obj.Refs})
 		}
 	}
 
-	for _, nar := range lostNars {
+	for _, nar := range check.lostNars {
 		lost = append(lost, object{Key: nar})
 	}
 
 	if len(lost) == 0 {
 		return nil
+	}
+
+	encoded, err := json.Marshal(lost)
+	if err != nil {
+		return fmt.Errorf("failed to encode objects S3 lost: %w", err)
 	}
 
 	tx, err := pool.Begin(ctx)
@@ -370,28 +385,6 @@ func (s *Service) markLost(
 		return fmt.Errorf("failed to wait for recording pushes: %w", err)
 	}
 
-	for _, obj := range existingObjects {
-		served, ok := kept[obj.Key]
-		if !ok {
-			continue
-		}
-
-		again, err := s.servedNar(ctx, obj.Key)
-		if err != nil {
-			return err
-		}
-
-		if again == served {
-			unref := slices.DeleteFunc(slices.Clone(obj.Refs), func(ref string) bool { return !slices.Contains(lostNars, ref) })
-			lost = append(lost, object{Key: obj.Key, Refs: obj.Refs, Unref: unref})
-		}
-	}
-
-	encoded, err := json.Marshal(lost)
-	if err != nil {
-		return fmt.Errorf("failed to encode objects S3 lost: %w", err)
-	}
-
 	if err := queries.MarkLostObjects(ctx, pg.MarkLostObjectsParams{Objects: encoded, PushID: pushID}); err != nil {
 		return fmt.Errorf("failed to mark objects S3 lost: %w", err)
 	}
@@ -403,20 +396,31 @@ func (s *Service) markLost(
 	return nil
 }
 
+// narinfoCheck is what dropStaleNarinfos found: the NARs S3 has lost, the
+// narinfos left as their files name a NAR S3 has, with the row version read
+// before the file, and the error of any narinfo it could not read, which it
+// left as it is.
+type narinfoCheck struct {
+	lostNars []string
+	kept     map[string]string
+	unread   error
+}
+
 // dropStaleNarinfos marks for re-upload narinfos (and their listings) that may point
 // at a NAR S3 has lost. The database records every NAR ever pushed for a
 // store path in the narinfo's refs, but the narinfo in S3 names only one of
 // them. So a narinfo with a lost NAR in its refs is read, and is stale unless
-// it names a NAR S3 still has or this push carries; one that cannot be read
+// it names a NAR S3 still has or this push carries; one that cannot be decoded
 // is stale. NARs carried by this push are skipped because they will be in S3
-// again afterwards. It returns the NARs S3 has lost, and the narinfos left
-// as their files name a NAR S3 has, with that NAR.
+// again afterwards.
 func (s *Service) dropStaleNarinfos(
 	ctx context.Context,
+	pool *pgxpool.Pool,
+	pushID int64,
 	present map[string]bool,
 	existingObjects []pg.GetExistingObjectsRow,
 	objectsMap map[string]objectWithRefs,
-) ([]string, map[string]string, error) {
+) (narinfoCheck, error) {
 	narsByNarinfo := make(map[string][]string)
 
 	var nars []string
@@ -435,36 +439,62 @@ func (s *Service) dropStaleNarinfos(
 	}
 
 	if len(nars) == 0 {
-		return nil, nil, nil
+		return narinfoCheck{}, nil
 	}
 
 	missing, err := s.checkS3ObjectsExist(ctx, nars)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to verify recorded NARs in S3: %w", err)
+		return narinfoCheck{}, fmt.Errorf("failed to verify recorded NARs in S3: %w", err)
 	}
 
-	kept := make(map[string]string)
+	var toRead []string
+
+	for narinfo, refs := range narsByNarinfo {
+		if present[narinfo] && slices.ContainsFunc(refs, func(nar string) bool { return missing[nar] }) {
+			toRead = append(toRead, narinfo)
+		}
+	}
+
+	check := narinfoCheck{lostNars: slices.Collect(maps.Keys(missing)), kept: make(map[string]string)}
+	versions := make(map[string]string, len(toRead))
+
+	var served map[string]string
+
+	if len(toRead) > 0 {
+		// Read before the files, as markLost requires.
+		rows, err := pg.New(pool).GetObjectVersions(ctx, pg.GetObjectVersionsParams{Keys: toRead, PushID: pushID})
+		if err != nil {
+			return narinfoCheck{}, fmt.Errorf("failed to get narinfo versions: %w", err)
+		}
+
+		for _, row := range rows {
+			versions[row.Key] = row.Version
+		}
+
+		served, check.unread = s.servedNars(ctx, toRead)
+	}
 
 	for narinfo, refs := range narsByNarinfo {
 		if !slices.ContainsFunc(refs, func(nar string) bool { return missing[nar] }) {
 			continue
 		}
 
-		if present[narinfo] {
-			served, err := s.servedNar(ctx, narinfo)
-			if err != nil {
-				return nil, nil, err
+		// Only a present narinfo was read. One that could not be is left.
+		url, read := served[narinfo]
+		if present[narinfo] && !read {
+			continue
+		}
+
+		if read && slices.Contains(refs, url) && !missing[url] {
+			if version, ok := versions[narinfo]; ok {
+				check.kept[narinfo] = version
 			}
 
-			if slices.Contains(refs, served) && !missing[served] {
-				kept[narinfo] = served
+			continue
+		}
 
-				continue
-			}
-
-			if _, pushed := objectsMap[served]; pushed && narRe.MatchString(served) {
-				continue
-			}
+		if _, pushed := objectsMap[url]; read && pushed && narRe.MatchString(url) {
+			continue
 		}
 
 		slog.Warn("Narinfo references a NAR missing from S3, will re-upload", "narinfo", narinfo)
@@ -477,7 +507,43 @@ func (s *Service) dropStaleNarinfos(
 		}
 	}
 
-	return slices.Collect(maps.Keys(missing)), kept, nil
+	return check, nil
+}
+
+// servedNars reads the narinfos in S3 as checkS3ObjectsExist checks
+// objects, and returns the URL each names. A narinfo it could not read is
+// left out, and its error returned.
+func (s *Service) servedNars(ctx context.Context, keys []string) (map[string]string, error) {
+	served := make(map[string]string, len(keys))
+
+	var (
+		mu   sync.Mutex
+		errs []error
+		g    errgroup.Group
+	)
+
+	g.SetLimit(s.S3Concurrency)
+
+	for _, key := range keys {
+		g.Go(func() error {
+			url, err := s.servedNar(ctx, key)
+
+			mu.Lock()
+			defer mu.Unlock()
+
+			if err != nil {
+				errs = append(errs, err)
+			} else {
+				served[key] = url
+			}
+
+			return nil
+		})
+	}
+
+	_ = g.Wait()
+
+	return served, errors.Join(errs...)
 }
 
 // servedNar returns the URL a narinfo in S3 names, or "" if S3 has no such
