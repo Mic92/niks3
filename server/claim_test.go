@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -12,12 +14,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/Mic92/niks3/api"
 	"github.com/Mic92/niks3/server"
 	"github.com/Mic92/niks3/server/pg"
 	"github.com/Mic92/niks3/server/signing"
+	"github.com/klauspost/compress/zstd"
 	"github.com/minio/minio-go/v7"
 )
 
@@ -577,6 +581,22 @@ func TestClaim_ReplacedNarinfoKeepsTheLog(t *testing.T) {
 	}
 }
 
+// keptNarinfo adds a narinfo row that refers to a NAR S3 lost, that of
+// build 1/1, and to one S3 has, which its file is to name. It returns the
+// narinfo key and that NAR.
+func keptNarinfo(t *testing.T, service *server.Service) (string, string) {
+	t.Helper()
+
+	key, gone, served := newBuild(1, 1, 1).keys()[0], newBuild(1, 1, 1).nars[0], newBuild(1, 2, 1).nars[0]
+
+	_, err := service.Pool.Exec(t.Context(), `INSERT INTO objects (key, refs) VALUES ($1, $2), ($3, '{}'), ($4, '{}')`,
+		key, []string{gone, served}, gone, served)
+	ok(t, err)
+	putObject(t, service, served)
+
+	return key, served
+}
+
 // A narinfo row refers to a NAR S3 lost, and to the NAR its file in S3
 // names, which S3 still has. A verifying push leaves the narinfo.
 func TestClaim_NarinfoNamingAKeptNarIsLeft(t *testing.T) {
@@ -585,16 +605,9 @@ func TestClaim_NarinfoNamingAKeptNarIsLeft(t *testing.T) {
 	service := claimService(t)
 	defer service.Close()
 
-	ctx := t.Context()
-
-	key, gone, served := newBuild(1, 1, 1).keys()[0], newBuild(1, 1, 1).nars[0], newBuild(1, 2, 1).nars[0]
-
-	_, err := service.Pool.Exec(ctx, `INSERT INTO objects (key, refs) VALUES ($1, $2), ($3, '{}'), ($4, '{}')`,
-		key, []string{gone, served}, gone, served)
-	ok(t, err)
-	putTestObject(ctx, t, service, key, zstdCompress(t, []byte("StorePath: /nix/store/x\nURL: "+served+"\n")),
+	key, served := keptNarinfo(t, service)
+	putTestObject(t.Context(), t, service, key, zstdCompress(t, []byte("StorePath: /nix/store/x\nURL: "+served+"\n")),
 		minio.PutObjectOptions{ContentEncoding: "zstd"})
-	putObject(t, service, served)
 
 	resp := verifyingPush(t, service, newBuild(1, 3, 1))
 
@@ -604,6 +617,63 @@ func TestClaim_NarinfoNamingAKeptNarIsLeft(t *testing.T) {
 
 	if n := countRows(t, service, `SELECT count(*) FROM objects WHERE key = $1 AND deleted_at IS NULL`, key); n != 1 {
 		t.Errorf("narinfo %s was tombstoned, though its file names %s, which S3 has", key, served)
+	}
+}
+
+// S3 fails while a verifying push reads a narinfo file. The push fails, as
+// it does when S3 fails a check, and the narinfo stays live.
+func TestClaim_NarinfoReadErrorFailsThePush(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	key, served := keptNarinfo(t, service)
+	putTestObject(t.Context(), t, service, key, []byte("StorePath: /nix/store/x\nURL: "+served+"\n"), minio.PutObjectOptions{})
+
+	service.MinioClient = interceptedS3Client(t, func(r *http.Request, next http.RoundTripper) (*http.Response, error) {
+		resp, err := next.RoundTrip(r)
+		if err == nil && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/"+key) {
+			resp.Body = struct {
+				io.Reader
+				io.Closer
+			}{iotest.ErrReader(errors.New("connection reset")), resp.Body}
+		}
+
+		return resp, err //nolint:wrapcheck // test transport
+	})
+
+	if rr := sendPush(t.Context(), service, verifyingPushBody(t, newBuild(1, 3, 1))); rr.Code == http.StatusOK {
+		t.Errorf("a verifying push succeeded though S3 failed while it read narinfo %s", key)
+	}
+
+	if n := countRows(t, service, `SELECT count(*) FROM objects WHERE key = $1 AND deleted_at IS NULL`, key); n != 1 {
+		t.Errorf("narinfo %s was tombstoned, though S3 failed while it was read", key)
+	}
+}
+
+// A narinfo file decodes to more than the proxy serves. A verifying push
+// asks for it again, though it names a NAR S3 has.
+func TestClaim_OversizedNarinfoIsStale(t *testing.T) {
+	t.Parallel()
+
+	service := claimService(t)
+	defer service.Close()
+
+	key, served := keptNarinfo(t, service)
+
+	// Written as a stream, so the frame does not state its size.
+	var file bytes.Buffer
+
+	encoder, err := zstd.NewWriter(&file)
+	ok(t, err)
+	_, err = encoder.Write(append([]byte("URL: "+served+"\n"), bytes.Repeat([]byte("References: x\n"), server.MaxNarinfoSize/14+1)...))
+	ok(t, err)
+	ok(t, encoder.Close())
+	putTestObject(t.Context(), t, service, key, file.Bytes(), minio.PutObjectOptions{ContentEncoding: "zstd"})
+
+	if _, pending := verifyingPush(t, service, newBuild(1, 3, 1)).PendingObjects[key]; !pending {
+		t.Errorf("narinfo %s decodes to more than %d bytes and is not to be uploaded again", key, server.MaxNarinfoSize)
 	}
 }
 

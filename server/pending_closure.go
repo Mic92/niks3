@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -446,30 +447,52 @@ func (s *Service) dropStaleNarinfos(
 	return slices.Collect(maps.Keys(missing)), nil
 }
 
-// servedNar returns the URL a narinfo in S3 names, or "" if the narinfo is
-// gone or cannot be read.
+// servedNar returns the URL a narinfo in S3 names, or "" if S3 has no such
+// file, or it is larger than maxNarinfoSize as stored or decoded, as the
+// proxy refuses to decode it, cannot be decoded, or names no URL. Any other
+// S3 error fails the push.
 func (s *Service) servedNar(ctx context.Context, key string) (string, error) {
 	if err := s.S3RateLimiter.Wait(ctx); err != nil {
 		return "", fmt.Errorf("rate limiter: %w", err)
 	}
 
+	var (
+		info minio.ObjectInfo
+		raw  []byte
+	)
+
 	obj, err := s.MinioClient.GetObject(ctx, s.Bucket, key, minio.GetObjectOptions{})
-	if err != nil {
-		return "", fmt.Errorf("failed to read narinfo %q: %w", key, err)
+	if err == nil {
+		defer func() { _ = obj.Close() }()
+
+		info, err = obj.Stat()
 	}
 
-	defer func() { _ = obj.Close() }()
+	if err == nil {
+		raw, err = io.ReadAll(io.LimitReader(obj, maxNarinfoSize+1))
+	}
 
-	info, err := obj.Stat()
 	if err != nil {
+		if isRateLimitError(err) {
+			s.S3RateLimiter.RecordThrottle()
+		}
+
 		if minio.ToErrorResponse(err).Code == minio.NoSuchKey {
+			s.S3RateLimiter.RecordSuccess()
+
 			return "", nil
 		}
 
 		return "", fmt.Errorf("failed to read narinfo %q: %w", key, err)
 	}
 
-	var body io.Reader = obj
+	s.S3RateLimiter.RecordSuccess()
+
+	if len(raw) > maxNarinfoSize {
+		return "", nil
+	}
+
+	plain := raw
 
 	if strings.EqualFold(objectContentEncoding(&info), "zstd") {
 		decoder, ok := zstdDecoderPool.Get().(*zstd.Decoder)
@@ -479,18 +502,19 @@ func (s *Service) servedNar(ctx context.Context, key string) (string, error) {
 
 		defer zstdDecoderPool.Put(decoder)
 
-		// An unreadable narinfo is stale.
-		if decoder.Reset(obj) != nil {
+		// The file is read whole, so an error here is the file's.
+		if decoder.Reset(bytes.NewReader(raw)) != nil {
 			return "", nil
 		}
 
 		defer func() { _ = decoder.Reset(nil) }()
 
-		body = decoder
+		if plain, err = io.ReadAll(io.LimitReader(decoder, maxNarinfoSize+1)); err != nil {
+			return "", nil
+		}
 	}
 
-	plain, err := io.ReadAll(io.LimitReader(body, maxNarinfoSize))
-	if err != nil {
+	if len(plain) > maxNarinfoSize {
 		return "", nil
 	}
 
