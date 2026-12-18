@@ -44,8 +44,9 @@ func getClosure(ctx context.Context, pool *pgxpool.Pool, closureKey string) (*Cl
 }
 
 // deleteClosuresBefore deletes the closures not updated since cutoff, except
-// pinned ones. A pin that commits after the lock is seen by the delete.
-func deleteClosuresBefore(ctx context.Context, pool *pgxpool.Pool, cutoff time.Time) (int, error) {
+// pinned ones and what a pin pointed at until pinReadGrace ago. A pin that
+// commits after the lock is seen by the delete.
+func deleteClosuresBefore(ctx context.Context, pool *pgxpool.Pool, cutoff time.Time, pinReadGrace time.Duration) (int, error) {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("failed to begin transaction: %w", err)
@@ -55,12 +56,17 @@ func deleteClosuresBefore(ctx context.Context, pool *pgxpool.Pool, cutoff time.T
 
 	queries := pg.New(tx)
 
-	keys, err := queries.LockOldClosures(ctx, pgtype.Timestamp{Time: cutoff, Valid: true})
+	grace := pgtype.Interval{Valid: true, Microseconds: pinReadGrace.Microseconds()}
+
+	keys, err := queries.LockOldClosures(ctx, pg.LockOldClosuresParams{
+		Cutoff: pgtype.Timestamp{Time: cutoff, Valid: true},
+		Grace:  grace,
+	})
 	if err != nil {
 		return 0, fmt.Errorf("failed to lock older closures: %w", err)
 	}
 
-	count, err := queries.DeleteUnpinnedClosures(ctx, keys)
+	count, err := queries.DeleteUnpinnedClosures(ctx, pg.DeleteUnpinnedClosuresParams{Keys: keys, Grace: grace})
 	if err != nil {
 		return 0, fmt.Errorf("failed to delete older closures: %w", err)
 	}
