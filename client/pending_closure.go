@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"net/url"
 )
 
 // createPendingClosureRequest is the request to create a pending closure.
@@ -64,7 +65,7 @@ type NarinfoMetadata struct {
 // CompletePendingClosure marks a closure or push (route) as complete after all objects have been uploaded.
 // This should be called after narinfos have been signed and uploaded.
 func (c *Client) CompletePendingClosure(ctx context.Context, route, closureID string) error {
-	reqURL := c.baseURL.JoinPath("api", route, closureID, "complete")
+	reqURL := c.baseURL.JoinPath("api", url.PathEscape(route), url.PathEscape(closureID), "complete")
 
 	if err := c.doJSONRequest(ctx, http.MethodPost, reqURL.String(), nil, nil, http.StatusOK, http.StatusNoContent); err != nil {
 		return err
@@ -104,7 +105,7 @@ type SignedNarinfos struct {
 
 // SignPendingClosure has the server sign narinfos and realisations.
 func (c *Client) SignPendingClosure(ctx context.Context, route, closureID string, narinfos map[string]NarinfoMetadata, realisations map[string]RealisationMetadata) (*SignedNarinfos, error) {
-	reqURL := c.baseURL.JoinPath("api", route, closureID, "sign")
+	reqURL := c.baseURL.JoinPath("api", url.PathEscape(route), url.PathEscape(closureID), "sign")
 
 	reqBody := signNarinfosRequest{
 		Narinfos:     narinfos,
