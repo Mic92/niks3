@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"net/url"
 )
 
 type createPinRequest struct {
@@ -22,7 +23,7 @@ type PinInfo struct {
 // The pin protects the associated closure from garbage collection and
 // makes the store path retrievable via curl cache.domain.tld/pins/<name>.
 func (c *Client) CreatePin(ctx context.Context, name, storePath string) error {
-	reqURL := c.baseURL.JoinPath("api/pins", name)
+	reqURL := c.baseURL.JoinPath("api/pins", url.PathEscape(name))
 
 	reqBody := createPinRequest{
 		StorePath: storePath,
@@ -53,7 +54,7 @@ func (c *Client) ListPins(ctx context.Context) ([]PinInfo, error) {
 
 // DeletePin deletes a pin by name.
 func (c *Client) DeletePin(ctx context.Context, name string) error {
-	reqURL := c.baseURL.JoinPath("api/pins", name)
+	reqURL := c.baseURL.JoinPath("api/pins", url.PathEscape(name))
 
 	if err := c.doJSONRequest(ctx, http.MethodDelete, reqURL.String(), nil, nil, http.StatusOK, http.StatusNoContent); err != nil {
 		return err
