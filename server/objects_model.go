@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/Mic92/niks3/server/pg"
 	"github.com/minio/minio-go/v7"
@@ -54,7 +55,7 @@ func (s *Service) sweepBatch(ctx context.Context, gracePeriod int32, afterKey st
 
 	objectCh := make(chan minio.ObjectInfo, len(unpending))
 	for _, key := range unpending {
-		objectCh <- minio.ObjectInfo{Key: key}
+		objectCh <- minio.ObjectInfo{Key: s.s3Key(key)}
 	}
 
 	close(objectCh)
@@ -82,7 +83,11 @@ func (s *Service) sweepBatch(ctx context.Context, gracePeriod int32, afterKey st
 			continue
 		}
 
-		deleted = append(deleted, result.ObjectName)
+		key := result.ObjectName
+		if s.S3Prefix != "" {
+			key = strings.TrimPrefix(key, s.S3Prefix+"/")
+		}
+		deleted = append(deleted, key)
 	}
 
 	if err := pg.New(tx).DeleteObjects(ctx, deleted); err != nil {
