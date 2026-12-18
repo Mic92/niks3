@@ -102,6 +102,18 @@ func parseStreamRequest(line string) streamJob {
 	return streamJob{id: req.ID, paths: req.Paths, whole: true}
 }
 
+// A failed request repeats its message for every path, and a reader that
+// falls behind stalls all pushes.
+const maxResultMessage = 4096
+
+func truncateMessage(msg string) string {
+	if len(msg) <= maxResultMessage {
+		return msg
+	}
+
+	return strings.ToValidUTF8(msg[:maxResultMessage], "") + " [truncated]"
+}
+
 func (j streamJob) failed(msg string) []StreamResult {
 	results := make([]StreamResult, 0, len(j.paths))
 	for _, p := range j.paths {
@@ -155,6 +167,8 @@ func (s *StreamPusher) Run(ctx context.Context, in io.Reader, out io.Writer) err
 				outMu.Lock()
 
 				for _, r := range results {
+					r.Message = truncateMessage(r.Message)
+
 					if err := enc.Encode(r); err != nil {
 						slog.Error("Failed to write result", "error", err)
 					}
