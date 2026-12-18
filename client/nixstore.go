@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -214,6 +216,24 @@ type PathInfo struct {
 
 // GetPathInfoRecursive queries Nix for path info including all dependencies.
 func GetPathInfoRecursive(ctx context.Context, storePaths []string, nixEnv []string) (map[string]*PathInfo, error) {
+	// The kernel limits the size of a command line.
+	const maxPerChunk = 1000
+
+	result := make(map[string]*PathInfo)
+
+	for chunk := range slices.Chunk(storePaths, maxPerChunk) {
+		pathInfos, err := queryPathInfoRecursive(ctx, chunk, nixEnv)
+		if err != nil {
+			return nil, err
+		}
+
+		maps.Copy(result, pathInfos)
+	}
+
+	return result, nil
+}
+
+func queryPathInfoRecursive(ctx context.Context, storePaths []string, nixEnv []string) (map[string]*PathInfo, error) {
 	args := make([]string, 0, 6+len(storePaths))
 	args = append(args, "--extra-experimental-features", "nix-command", "path-info", "--recursive", "--json", "--")
 	args = append(args, storePaths...)
@@ -225,7 +245,7 @@ func GetPathInfoRecursive(ctx context.Context, storePaths []string, nixEnv []str
 
 	output, err := cmd.Output()
 	if err != nil {
-		cmdStr := "nix " + strings.Join(args, " ")
+		cmdStr := fmt.Sprintf("nix path-info --recursive --json (%d paths)", len(storePaths))
 
 		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 			return nil, fmt.Errorf("command failed: %s\nstderr: %s\nerror: %w", cmdStr, exitErr.Stderr, err)
