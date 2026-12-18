@@ -1,12 +1,12 @@
 package client
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"path/filepath"
 	"sync"
 
@@ -38,9 +38,14 @@ func (c *Client) compressAndSimpleUploadNAR(ctx context.Context, storePath, pres
 	}
 	defer zstdEncoderPool.Put(encoder)
 
-	var buf bytes.Buffer
+	file, err := spoolFile()
+	if err != nil {
+		return err
+	}
 
-	encoder.Reset(&buf)
+	defer func() { _ = file.Close() }()
+
+	encoder.Reset(file)
 
 	listing, err := DumpPathWithListing(encoder, storePath)
 	if err != nil {
@@ -53,7 +58,18 @@ func (c *Client) compressAndSimpleUploadNAR(ctx context.Context, storePath, pres
 
 	onListing(listing)
 
-	if err := c.UploadBytesToPresignedURLWithHeaders(ctx, presignedURL, buf.Bytes(), nil); err != nil {
+	size, err := file.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return fmt.Errorf("sizing compressed NAR: %w", err)
+	}
+
+	resp, err := c.putFile(ctx, presignedURL, file, size, nil)
+	if err != nil {
+		return fmt.Errorf("uploading NAR %s: %w", objectKey, err)
+	}
+	defer deferCloseBody(resp)
+
+	if err := checkResponse(resp, http.StatusOK, http.StatusNoContent); err != nil {
 		return fmt.Errorf("uploading NAR %s: %w", objectKey, err)
 	}
 

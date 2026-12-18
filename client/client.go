@@ -1,7 +1,6 @@
 package client
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -275,21 +274,4 @@ func checkResponse(resp *http.Response, acceptedStatuses ...int) error {
 	body, _ := io.ReadAll(resp.Body)
 
 	return &HTTPStatusError{StatusCode: resp.StatusCode, Body: string(body)}
-}
-
-func (c *Client) putBytes(ctx context.Context, url string, data []byte) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, bytes.NewReader(data))
-	if err != nil {
-		return nil, fmt.Errorf("creating request: %w", err)
-	}
-
-	req.ContentLength = int64(len(data))
-	req.Header.Set("Content-Type", "application/octet-stream")
-
-	resp, err := c.DoS3Request(ctx, req)
-	if err != nil {
-		return nil, fmt.Errorf("uploading: %w", err)
-	}
-
-	return resp, nil
 }

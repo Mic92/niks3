@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -142,7 +143,7 @@ func (c *Client) CompleteMultipartUpload(ctx context.Context, objectKey, uploadI
 	return c.doJSONRequest(ctx, http.MethodPost, reqURL.String(), reqBody, nil, http.StatusOK, http.StatusNoContent)
 }
 
-// partsInFlight bounds concurrent part PUTs (and part-sized buffers) per NAR.
+// partsInFlight bounds concurrent part PUTs (and part spool files) per NAR.
 const partsInFlight = 4
 
 var errProducerFailed = errors.New("producer failed")
@@ -197,7 +198,7 @@ func (c *Client) uploadParts(ctx context.Context, r io.Reader, multipartInfo *Mu
 	)
 
 	g, gctx := errgroup.WithContext(ctx)
-	// Taken before reading a part so buffers are bounded too, not just PUTs.
+	// Taken before reading a part so spool files are bounded too, not just PUTs.
 	slots := make(chan struct{}, partsInFlight)
 	partURLs := multipartInfo.PartURLs
 
@@ -221,10 +222,16 @@ func (c *Client) uploadParts(ctx context.Context, r io.Reader, multipartInfo *Mu
 				return nil
 			}
 
-			buffer := make([]byte, partSize)
+			file, err := spoolFile()
+			if err != nil {
+				<-slots
 
-			n, err := io.ReadFull(r, buffer)
+				return fmt.Errorf("staging part %d: %w", partNumber, err)
+			}
+
+			n, err := spoolPart(file, r, int64(partSize))
 			if n == 0 {
+				_ = file.Close()
 				<-slots
 
 				if errors.Is(err, io.EOF) {
@@ -234,19 +241,21 @@ func (c *Client) uploadParts(ctx context.Context, r io.Reader, multipartInfo *Mu
 				return fmt.Errorf("reading part %d: %w", partNumber, err)
 			}
 
-			last := errors.Is(err, io.ErrUnexpectedEOF)
+			last := errors.Is(err, io.EOF)
 			if err != nil && !last {
+				_ = file.Close()
 				<-slots
 
 				return fmt.Errorf("reading part %d: %w", partNumber, err)
 			}
 
-			partURL, partData := partURLs[partNumber-1], buffer[:n]
+			partURL := partURLs[partNumber-1]
 
 			g.Go(func() error {
 				defer func() { <-slots }()
+				defer func() { _ = file.Close() }()
 
-				etag, err := c.uploadPart(gctx, partURL, partData)
+				etag, err := c.uploadPart(gctx, partURL, file, n)
 				if err != nil {
 					return fmt.Errorf("uploading part %d: %w", partNumber, err)
 				}
@@ -278,9 +287,27 @@ func (c *Client) uploadParts(ctx context.Context, r io.Reader, multipartInfo *Mu
 	return completedParts, nil
 }
 
-// uploadPart uploads a single part and returns the ETag.
-func (c *Client) uploadPart(ctx context.Context, partURL string, data []byte) (string, error) {
-	resp, err := c.putBytes(ctx, partURL, data)
+// spoolPart copies up to size bytes of r into file, with io.CopyN's results,
+// through a pooled buffer: (*os.File).ReadFrom would allocate one per part.
+func spoolPart(file *os.File, r io.Reader, size int64) (int64, error) {
+	bufPtr, ok := copyBufferPool.Get().(*[]byte)
+	if !ok {
+		return 0, errors.New("invalid buffer type from pool")
+	}
+	defer copyBufferPool.Put(bufPtr)
+
+	n, err := io.CopyBuffer(struct{ io.Writer }{file}, io.LimitReader(r, size), *bufPtr)
+	if err == nil && n < size {
+		err = io.EOF
+	}
+
+	return n, err
+}
+
+// uploadPart uploads the first size bytes of file as a single part and
+// returns the ETag.
+func (c *Client) uploadPart(ctx context.Context, partURL string, file *os.File, size int64) (string, error) {
+	resp, err := c.putFile(ctx, partURL, file, size, nil)
 	if err != nil {
 		return "", err
 	}
