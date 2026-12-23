@@ -229,7 +229,7 @@ func (c *Client) uploadParts(ctx context.Context, r io.Reader, multipartInfo *Mu
 				return fmt.Errorf("staging part %d: %w", partNumber, err)
 			}
 
-			n, err := spoolPart(file, r, int64(partSize))
+			n, err := io.CopyN(file, r, int64(partSize))
 			if n == 0 {
 				_ = file.Close()
 				<-slots
@@ -285,23 +285,6 @@ func (c *Client) uploadParts(ctx context.Context, r io.Reader, multipartInfo *Mu
 	slices.SortFunc(completedParts, func(a, b CompletedPart) int { return a.PartNumber - b.PartNumber })
 
 	return completedParts, nil
-}
-
-// spoolPart copies up to size bytes of r into file, with io.CopyN's results,
-// through a pooled buffer: (*os.File).ReadFrom would allocate one per part.
-func spoolPart(file *os.File, r io.Reader, size int64) (int64, error) {
-	bufPtr, ok := copyBufferPool.Get().(*[]byte)
-	if !ok {
-		return 0, errors.New("invalid buffer type from pool")
-	}
-	defer copyBufferPool.Put(bufPtr)
-
-	n, err := io.CopyBuffer(struct{ io.Writer }{file}, io.LimitReader(r, size), *bufPtr)
-	if err == nil && n < size {
-		err = io.EOF
-	}
-
-	return n, err
 }
 
 // uploadPart uploads the first size bytes of file as a single part and
