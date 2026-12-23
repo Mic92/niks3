@@ -53,7 +53,7 @@ func afterQuery(t *testing.T, service *server.Service, name string, f func()) {
 	traceQueries(t, service, &queryHook{name: name, f: f})
 }
 
-func traceQueries(t *testing.T, service *server.Service, h pgx.QueryTracer) {
+func traceQueries(t *testing.T, service *server.Service, h *queryHook) {
 	t.Helper()
 
 	cfg := service.Pool.Config()
