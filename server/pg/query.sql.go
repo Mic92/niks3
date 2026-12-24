@@ -679,8 +679,11 @@ WITH lost AS (
     FROM objects AS o
     INNER JOIN jsonb_to_recordset($1::jsonb) AS t (key varchar, refs varchar []) ON t.key = o.key
     WHERE o.deleted_at IS NULL
-      AND ARRAY(SELECT DISTINCT r FROM unnest(o.refs) AS r WHERE r LIKE 'nar/%' ORDER BY r)
-      = ARRAY(SELECT DISTINCT r FROM unnest(t.refs) AS r WHERE r LIKE 'nar/%' ORDER BY r)
+      AND (
+          t.refs IS NULL
+          OR ARRAY(SELECT DISTINCT r FROM unnest(o.refs) AS r WHERE r LIKE 'nar/%' ORDER BY r)
+          = ARRAY(SELECT DISTINCT r FROM unnest(t.refs) AS r WHERE r LIKE 'nar/%' ORDER BY r)
+      )
       AND NOT EXISTS (
           SELECT 1 FROM pending_objects AS po
           WHERE po.key = o.key AND po.pending_closure_id <> $2::bigint
