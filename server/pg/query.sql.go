@@ -678,8 +678,9 @@ WITH lost AS (
     SELECT o.key
     FROM objects AS o
     INNER JOIN jsonb_to_recordset($1::jsonb) AS t (key varchar, refs varchar []) ON t.key = o.key
-    WHERE (t.refs IS NULL OR o.refs = t.refs)
-      AND o.deleted_at IS NULL
+    WHERE o.deleted_at IS NULL
+      AND ARRAY(SELECT DISTINCT r FROM unnest(o.refs) AS r WHERE r LIKE 'nar/%' ORDER BY r)
+      = ARRAY(SELECT DISTINCT r FROM unnest(t.refs) AS r WHERE r LIKE 'nar/%' ORDER BY r)
       AND NOT EXISTS (
           SELECT 1 FROM pending_objects AS po
           WHERE po.key = o.key AND po.pending_closure_id <> $2::bigint
@@ -701,8 +702,8 @@ type MarkLostObjectsParams struct {
 	PushID  int64  `json:"push_id"`
 }
 
-// Tombstones objects S3 lost. Skips a row whose refs differ from the given
-// ones, since it was uploaded again, and one another push has pending, since
+// Tombstones objects S3 lost. Skips a row whose NARs differ from the given
+// refs, since it was uploaded again, and one another push has pending, since
 // that push may commit it without an upload. Byte order avoids deadlocks.
 func (q *Queries) MarkLostObjects(ctx context.Context, arg MarkLostObjectsParams) error {
 	_, err := q.db.Exec(ctx, markLostObjects, arg.Objects, arg.PushID)
