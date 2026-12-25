@@ -67,14 +67,18 @@ func getEnvOrDefaultFloat(key string, defaultValue float64) float64 {
 	return defaultValue
 }
 
-func getEnvOrDefaultDuration(key string, defaultValue time.Duration) time.Duration {
-	if value, ok := os.LookupEnv(key); ok {
-		if duration, err := time.ParseDuration(value); err == nil {
-			return duration
-		}
+func getEnvOrDefaultDuration(key string, defaultValue time.Duration) (time.Duration, error) {
+	value := os.Getenv(key)
+	if value == "" {
+		return defaultValue, nil
 	}
 
-	return defaultValue
+	duration, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s: %w", key, err)
+	}
+
+	return duration, nil
 }
 
 func readSecretFile(path string) (string, error) {
@@ -180,7 +184,12 @@ func validateTLSOptions(opts *options) error {
 	return nil
 }
 
-func registerMTLSFlags(opts *options) {
+func registerMTLSFlags(opts *options) error {
+	pinReadGrace, err := getEnvOrDefaultDuration("NIKS3_PIN_READ_GRACE", time.Hour)
+	if err != nil {
+		return err
+	}
+
 	flag.StringVar(&opts.MTLSProxyHeader, "mtls-proxy-header", getEnvOrDefault("NIKS3_MTLS_PROXY_HEADER", ""),
 		"Header set to SUCCESS by the reverse proxy after mTLS client cert verification (e.g. X-SSL-Client-Verify). Requests with it skip bearer auth")
 	flag.StringVar(&opts.MTLSProxySocket, "mtls-proxy-socket", getEnvOrDefault("NIKS3_MTLS_PROXY_SOCKET", ""),
@@ -194,14 +203,20 @@ func registerMTLSFlags(opts *options) {
 		"Gate the read proxy behind mTLS for certs whose subject DN matches this glob. Repeat for multiple patterns. Empty = public reads")
 	flag.Var((*pinReadRulesFlag)(&opts.MTLSPinReadRules), "mtls-read-pin",
 		"Let certificates read only what a pin reaches, as <subject-glob>=<pin-glob>. {cn} in the pin glob stands for the common name. Repeatable")
-	flag.DurationVar(&opts.PinReadGrace, "pin-read-grace",
-		getEnvOrDefaultDuration("NIKS3_PIN_READ_GRACE", time.Hour),
+	flag.DurationVar(&opts.PinReadGrace, "pin-read-grace", pinReadGrace,
 		"How long the previous target of a pin stays readable after the pin moves, unless it moves again")
+
+	return nil
 }
 
 // registerBucketFlags registers the flags for what the server writes to and
 // serves from the bucket.
-func registerBucketFlags(opts *options) {
+func registerBucketFlags(opts *options) error {
+	readRedirectTTL, err := getEnvOrDefaultDuration("NIKS3_READ_REDIRECT_TTL", 0)
+	if err != nil {
+		return err
+	}
+
 	flag.IntVar(&opts.CachePriority, "cache-priority", getEnvOrDefaultInt("NIKS3_CACHE_PRIORITY", defaultCachePriority),
 		"Priority advertised in nix-cache-info. Lower is preferred (cache.nixos.org uses 40)")
 	flag.IntVar(&opts.AbortIncompleteUploadsDays, "abort-incomplete-uploads-days",
@@ -210,10 +225,11 @@ func registerBucketFlags(opts *options) {
 	flag.BoolVar(&opts.EnableReadProxy, "enable-read-proxy",
 		getEnvOrDefaultBool("NIKS3_ENABLE_READ_PROXY", false),
 		"Serve cache objects by proxying reads from S3 (for private buckets)")
-	flag.DurationVar(&opts.ReadRedirectTTL, "read-redirect-ttl",
-		getEnvOrDefaultDuration("NIKS3_READ_REDIRECT_TTL", 0),
+	flag.DurationVar(&opts.ReadRedirectTTL, "read-redirect-ttl", readRedirectTTL,
 		"Answer NAR reads with a redirect to a presigned S3 URL valid for this long (e.g. 15m) instead of "+
 			"streaming them. Requires --enable-read-proxy. 0 disables")
+
+	return nil
 }
 
 func parseArgs() (*options, error) {
@@ -267,7 +283,11 @@ func parseArgs() (*options, error) {
 		"Maximum concurrent S3 operations (default: 100)")
 	flag.Float64Var(&opts.S3RateLimit, "s3-rate-limit", getEnvOrDefaultFloat("NIKS3_S3_RATE_LIMIT", 0),
 		"Initial S3 requests per second (0 = unlimited, adapts on 429)")
-	registerMTLSFlags(&opts)
+
+	if err := registerMTLSFlags(&opts); err != nil {
+		return nil, err
+	}
+
 	flag.StringVar(&opts.TLSCert, "tls-cert", getEnvOrDefault("NIKS3_TLS_CERT", ""),
 		"TLS certificate. When set with --tls-key the server terminates TLS itself instead of expecting a reverse proxy")
 	flag.StringVar(&opts.TLSKey, "tls-key", getEnvOrDefault("NIKS3_TLS_KEY", ""), "TLS private key")
@@ -275,7 +295,11 @@ func parseArgs() (*options, error) {
 		"CA bundle for native mTLS client cert verification. Subjects are checked against --mtls-bound-subject")
 	flag.StringVar(&maxNarSize, "max-nar-size", getEnvOrDefault("NIKS3_MAX_NAR_SIZE", ""),
 		"Maximum uncompressed NAR size accepted for upload (e.g. 2G, 512M). Empty or 0 means unlimited")
-	registerBucketFlags(&opts)
+
+	if err := registerBucketFlags(&opts); err != nil {
+		return nil, err
+	}
+
 	flag.BoolVar(&opts.Debug, "debug", getEnvOrDefaultBool("NIKS3_DEBUG", false),
 		"Enable debug logging (may leak sensitive information)")
 

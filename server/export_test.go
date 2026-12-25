@@ -72,6 +72,11 @@ func ResolveDBConnectionString(flagValue, file string, lookupEnv func(string) (s
 	return resolveDBConnectionString(flagValue, file, lookupEnv)
 }
 
+// GetEnvOrDefaultDuration exports getEnvOrDefaultDuration for tests.
+func GetEnvOrDefaultDuration(key string, defaultValue time.Duration) (time.Duration, error) {
+	return getEnvOrDefaultDuration(key, defaultValue)
+}
+
 // GlobToLike exports globToLike for tests.
 func GlobToLike(pattern string) string {
 	return globToLike(pattern)
