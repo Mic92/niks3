@@ -699,6 +699,101 @@ func nixEvalStorePath(t *testing.T, nixEnv []string, expr string) string {
 	return strings.Trim(strings.TrimSpace(string(output)), `"`)
 }
 
+func signNixStorePath(t *testing.T, nixEnv []string, storePath, keyName string) {
+	t.Helper()
+
+	keyPath := filepath.Join(t.TempDir(), "secret-key")
+
+	var stderr bytes.Buffer
+
+	cmd := exec.CommandContext(t.Context(), "nix", "key", "generate-secret", "--key-name", keyName)
+	cmd.Env = nixEnv
+	cmd.Stderr = &stderr
+
+	key, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("generating signing key: %v\n%s", err, stderr.String())
+	}
+
+	ok(t, os.WriteFile(keyPath, key, 0o600))
+
+	var signStderr bytes.Buffer
+
+	cmd = exec.CommandContext(t.Context(), "nix", "store", "sign", "--key-file", keyPath, storePath)
+	cmd.Env = nixEnv
+	cmd.Stderr = &signStderr
+
+	if _, err := cmd.Output(); err != nil {
+		t.Fatalf("signing %s: %v\n%s", storePath, err, signStderr.String())
+	}
+}
+
+// A root may reference an upstream-signed dependency that is omitted from
+// uploads, and that dependency may itself reference a private descendant that
+// must still be uploaded. The root's GC references contract through the
+// omitted path so the server accepts the commit and keeps the descendant live.
+func TestClientSkipsUpstreamSignedDependency(t *testing.T) {
+	t.Parallel()
+
+	testService := createTestServiceWithAuth(t, testAuthToken)
+	testService.UpstreamCacheKeyNames = []string{"cache.nixos.org-1"}
+	t.Cleanup(func() { testService.Close() })
+
+	ok(t, testService.InitializeBucket(t.Context()))
+
+	mux := http.NewServeMux()
+	registerTestHandlers(mux, testService)
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+
+	nixEnv := setupIsolatedNixStore(t)
+
+	privateExpr := `builtins.toFile "private-leaf" "private leaf"`
+	publicExpr := `builtins.toFile "upstream-dep" "${` + privateExpr + `}"`
+	topExpr := `builtins.toFile "private-top" "${` + publicExpr + `}"`
+
+	privatePath := nixEvalStorePath(t, nixEnv, privateExpr)
+	publicDepPath := nixEvalStorePath(t, nixEnv, publicExpr)
+	topPath := nixEvalStorePath(t, nixEnv, topExpr)
+
+	signNixStorePath(t, nixEnv, publicDepPath, "cache.nixos.org-1")
+
+	ok(t, pushToServer(t.Context(), ts.URL, testAuthToken, []string{topPath}, nixEnv))
+
+	topHash, err := client.GetStorePathHash(topPath)
+	ok(t, err)
+
+	privateHash, err := client.GetStorePathHash(privatePath)
+	ok(t, err)
+
+	publicHash, err := client.GetStorePathHash(publicDepPath)
+	ok(t, err)
+
+	for _, storeHash := range []string{topHash, privateHash} {
+		if n := countRows(t, testService, `SELECT count(*) FROM objects WHERE key = $1 AND deleted_at IS NULL`, storeHash+".narinfo"); n != 1 {
+			t.Errorf("%s.narinfo is not live after the push", storeHash)
+		}
+	}
+
+	if n := countRows(t, testService, `SELECT count(*) FROM objects WHERE key = $1`, publicHash+".narinfo"); n != 0 {
+		t.Errorf("upstream dependency narinfo was uploaded")
+	}
+
+	if n := countRows(t, testService,
+		`SELECT count(*) FROM objects WHERE key = $1 AND $2 = ANY(refs)`,
+		topHash+".narinfo", privateHash+".narinfo",
+	); n != 1 {
+		t.Errorf("root object does not reference reachable private dependency")
+	}
+
+	if n := countRows(t, testService,
+		`SELECT count(*) FROM objects WHERE key = $1 AND $2 = ANY(refs)`,
+		topHash+".narinfo", publicHash+".narinfo",
+	); n != 0 {
+		t.Errorf("root object still references filtered dependency")
+	}
+}
+
 // A mark that was running when the push started tombstones a dependency the
 // push was told is cached.
 func TestClientPushesAgainWhenADependencyIsCollected(t *testing.T) {

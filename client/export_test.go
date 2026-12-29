@@ -23,8 +23,14 @@ var PartSizeForNAR = partSizeForNAR //nolint:gochecknoglobals // test-only re-ex
 // FilterOversizedClosures re-exports filterOversizedClosures for the external test package.
 var FilterOversizedClosures = filterOversizedClosures //nolint:gochecknoglobals // test-only re-export
 
-// FilterUpstreamCachedPaths re-exports filterUpstreamCachedPaths for the external test package.
-var FilterUpstreamCachedPaths = filterUpstreamCachedPaths //nolint:gochecknoglobals // test-only re-export
+// FilterOversizedClosuresExcluding re-exports filterOversizedClosuresExcluding for tests.
+var FilterOversizedClosuresExcluding = filterOversizedClosuresExcluding //nolint:gochecknoglobals // test-only re-export
+
+// FindUpstreamCachedPaths re-exports findUpstreamCachedPaths for the external test package.
+var FindUpstreamCachedPaths = findUpstreamCachedPaths //nolint:gochecknoglobals // test-only re-export
+
+// PrepareClosuresExcluding re-exports prepareClosures for the external test package.
+var PrepareClosuresExcluding = prepareClosures //nolint:gochecknoglobals // test-only re-export
 
 // MultipartPartSize re-exports the default part size for tests.
 const MultipartPartSize = multipartPartSize
