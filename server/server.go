@@ -65,6 +65,10 @@ type options struct {
 	// upload. 0 means unlimited.
 	MaxNarSize uint64
 
+	// UpstreamCacheKeyNames lists signing key names of upstream caches.
+	// Clients skip non-root closure paths whose signatures match these names.
+	UpstreamCacheKeyNames []string
+
 	// CachePriority is advertised in nix-cache-info. Lower wins.
 	CachePriority int
 
@@ -144,6 +148,10 @@ type Service struct {
 	// MaxNarSize is advertised via /api/cache-config and enforced on
 	// pending-closure creation. 0 means unlimited.
 	MaxNarSize uint64
+
+	// UpstreamCacheKeyNames is advertised via /api/cache-config. Empty
+	// disables the client-side upstream cache filter.
+	UpstreamCacheKeyNames []string
 
 	// CachePriority is written to nix-cache-info. 0 means defaultCachePriority.
 	CachePriority int
@@ -282,6 +290,7 @@ func runServer(opts *options) error {
 		CacheURL:                   opts.CacheURL,
 		ServerURL:                  opts.ServerURL,
 		MaxNarSize:                 opts.MaxNarSize,
+		UpstreamCacheKeyNames:      opts.UpstreamCacheKeyNames,
 		CachePriority:              opts.CachePriority,
 		AbortIncompleteUploadsDays: opts.AbortIncompleteUploadsDays,
 		GCTasks:                    NewGCTaskStore(),

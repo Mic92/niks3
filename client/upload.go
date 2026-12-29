@@ -269,6 +269,67 @@ func computeClosureMembership(topLevelPaths []string, pathInfos map[string]*Path
 	return closureMembership
 }
 
+// upstreamCacheFilterStats counts store paths dropped because they are signed
+// by an upstream cache.
+type upstreamCacheFilterStats struct {
+	Paths    int
+	NarBytes uint64
+}
+
+// filterUpstreamCachedPaths drops non-root closure paths whose signatures
+// include a configured upstream cache key name. Top-level paths are always
+// kept. A path signed by an upstream cache is assumed to be available there.
+func filterUpstreamCachedPaths(topLevelPaths []string, pathInfos map[string]*PathInfo, upstreamCacheKeyNames []string) (map[string]*PathInfo, upstreamCacheFilterStats) {
+	if len(upstreamCacheKeyNames) == 0 || len(pathInfos) == 0 {
+		return pathInfos, upstreamCacheFilterStats{}
+	}
+
+	upstreamKeys := make(map[string]struct{}, len(upstreamCacheKeyNames))
+	for _, key := range upstreamCacheKeyNames {
+		upstreamKeys[key] = struct{}{}
+	}
+
+	roots := make(map[string]struct{}, len(topLevelPaths))
+	for _, path := range topLevelPaths {
+		roots[path] = struct{}{}
+	}
+
+	filtered := make(map[string]*PathInfo, len(pathInfos))
+	var stats upstreamCacheFilterStats
+
+	for path, info := range pathInfos {
+		if _, isRoot := roots[path]; !isRoot && isSignedByUpstreamCache(info.Signatures, upstreamKeys) {
+			stats.Paths++
+			stats.NarBytes += info.NarSize
+
+			continue
+		}
+
+		filtered[path] = info
+	}
+
+	if stats.Paths == 0 {
+		return pathInfos, stats
+	}
+
+	return filtered, stats
+}
+
+func isSignedByUpstreamCache(signatures []string, upstreamKeys map[string]struct{}) bool {
+	for _, sig := range signatures {
+		name, _, ok := strings.Cut(sig, ":")
+		if !ok {
+			continue
+		}
+
+		if _, matched := upstreamKeys[name]; matched {
+			return true
+		}
+	}
+
+	return false
+}
+
 // skippedUploads counts store paths (and their uncompressed NAR bytes)
 // dropped by filterOversizedClosures.
 type skippedUploads struct {
@@ -575,6 +636,34 @@ func (c *Client) pushPaths(ctx context.Context, paths []string) ([]string, map[s
 	return closurePaths, reports, err
 }
 
+func (c *Client) applyUploadFilters(ctx context.Context, resolvedPaths []string, pathInfos map[string]*PathInfo) ([]string, map[string]*PathInfo, skippedUploads) {
+	var (
+		maxNarSize            uint64
+		upstreamCacheKeyNames []string
+	)
+
+	if cfg, err := c.GetCacheConfig(ctx); err != nil {
+		slog.Warn("Failed to fetch cache config, uploading without size or upstream cache filters", "error", err)
+	} else {
+		maxNarSize = cfg.MaxNarSize
+		upstreamCacheKeyNames = cfg.UpstreamCacheKeyNames
+	}
+
+	pathInfos, upstreamFiltered := filterUpstreamCachedPaths(resolvedPaths, pathInfos, upstreamCacheKeyNames)
+	if upstreamFiltered.Paths > 0 {
+		slog.Info("Skipped paths already signed by upstream caches",
+			"paths", upstreamFiltered.Paths,
+			"nar_bytes", upstreamFiltered.NarBytes)
+	}
+
+	var skipped skippedUploads
+
+	resolvedPaths, pathInfos, skipped = filterOversizedClosures(resolvedPaths, pathInfos, maxNarSize)
+	c.ReportSkippedUploads(ctx, skipped.Paths, skipped.NarBytes)
+
+	return resolvedPaths, pathInfos, skipped
+}
+
 func (c *Client) pushPathsOnce(ctx context.Context, args []string) ([]string, map[string]PathReport, error) {
 	startTime := time.Now()
 
@@ -660,19 +749,9 @@ func (c *Client) pushPathsOnce(ctx context.Context, args []string) ([]string, ma
 		closurePaths = append(closurePaths, storePath)
 	}
 
-	// Skip closures containing paths larger than the server's max NAR size.
-	var maxNarSize uint64
-
-	if cfg, err := c.GetCacheConfig(ctx); err != nil {
-		slog.Warn("Failed to fetch cache config, uploading without size limit", "error", err)
-	} else {
-		maxNarSize = cfg.MaxNarSize
-	}
-
-	var skipped skippedUploads
-
-	resolvedPaths, pathInfos, skipped = filterOversizedClosures(resolvedPaths, pathInfos, maxNarSize)
-	c.ReportSkippedUploads(ctx, skipped.Paths, skipped.NarBytes)
+	// Apply the server's upload filters: upstream-cache filtering first, then
+	// the max NAR size filter.
+	resolvedPaths, pathInfos, skipped := c.applyUploadFilters(ctx, resolvedPaths, pathInfos)
 
 	for p, why := range skipped.Reasons {
 		reports[p] = PathReport{Skipped: why}

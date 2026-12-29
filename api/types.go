@@ -97,6 +97,11 @@ type CacheConfig struct {
 	// accepts. Clients skip closures containing larger paths. 0 means unlimited.
 	MaxNarSize uint64 `json:"max_nar_size,omitempty"`
 
+	// UpstreamCacheKeyNames lists signing key names of trusted upstream
+	// caches. Clients skip non-root closure paths whose signatures include one
+	// of these names. Empty disables the filter.
+	UpstreamCacheKeyNames []string `json:"upstream_cache_key_names,omitempty"`
+
 	// Pushes is true if the server has POST /api/pushes. Older servers omit it.
 	Pushes bool `json:"pushes,omitempty"`
 

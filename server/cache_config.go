@@ -19,11 +19,12 @@ import (
 // caller must supply the audience itself (or the server has no OIDC for that CI).
 func (s *Service) CacheConfigHandler(w http.ResponseWriter, r *http.Request) {
 	cfg := api.CacheConfig{
-		SubstituterURL: s.CacheURL,
-		PublicKeys:     make([]string, 0, len(s.SigningKeys)),
-		MaxNarSize:     s.MaxNarSize,
-		Pushes:         true,
-		BuildTraces:    true,
+		SubstituterURL:        s.CacheURL,
+		PublicKeys:            make([]string, 0, len(s.SigningKeys)),
+		MaxNarSize:            s.MaxNarSize,
+		UpstreamCacheKeyNames: append([]string(nil), s.UpstreamCacheKeyNames...),
+		Pushes:                true,
+		BuildTraces:           true,
 	}
 
 	for _, key := range s.SigningKeys {

@@ -29,11 +29,12 @@ func TestCacheConfigHandler(t *testing.T) {
 	}
 
 	tests := []struct {
-		name     string
-		cacheURL string
-		keys     []signing.Signer
-		query    string
-		want     api.CacheConfig
+		name         string
+		cacheURL     string
+		keys         []signing.Signer
+		upstreamKeys []string
+		query        string
+		want         api.CacheConfig
 	}{
 		{
 			name:     "full config, no issuer",
@@ -84,6 +85,20 @@ func TestCacheConfigHandler(t *testing.T) {
 				// OIDCAudience omitted — validator is nil
 			},
 		},
+		{
+			name:         "upstream cache key names",
+			cacheURL:     "https://cache.example.com",
+			keys:         []signing.Signer{key},
+			upstreamKeys: []string{"cache.nixos.org-1"},
+			query:        "",
+			want: api.CacheConfig{
+				SubstituterURL:        "https://cache.example.com",
+				PublicKeys:            []string{testSigningPublic},
+				UpstreamCacheKeyNames: []string{"cache.nixos.org-1"},
+				Pushes:                true,
+				BuildTraces:           true,
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -91,8 +106,9 @@ func TestCacheConfigHandler(t *testing.T) {
 			t.Parallel()
 
 			s := &server.Service{
-				CacheURL:    tt.cacheURL,
-				SigningKeys: tt.keys,
+				CacheURL:              tt.cacheURL,
+				SigningKeys:           tt.keys,
+				UpstreamCacheKeyNames: tt.upstreamKeys,
 				// OIDCValidator: nil — issuer→audience wiring is covered by
 				// oidc.TestAudienceForIssuer; constructing a Validator
 				// requires live discovery.

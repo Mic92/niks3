@@ -232,6 +232,33 @@ func registerBucketFlags(opts *options) error {
 	return nil
 }
 
+func registerUpstreamCacheKeyNames(opts *options) {
+	keyNames := (*stringSliceFlag)(&opts.UpstreamCacheKeyNames)
+
+	if envKeys := getEnvOrDefault("NIKS3_UPSTREAM_CACHE_KEY_NAMES", ""); envKeys != "" {
+		for key := range strings.FieldsSeq(envKeys) {
+			_ = keyNames.Set(key)
+		}
+	}
+
+	flag.Var(keyNames, "upstream-cache-key-name",
+		"Signing key name of an upstream cache (e.g. cache.nixos.org-1). Clients skip non-root paths signed by these keys. Repeatable")
+}
+
+func validateOptions(opts *options) error {
+	for _, key := range opts.UpstreamCacheKeyNames {
+		if key == "" || strings.Contains(key, ":") {
+			return fmt.Errorf("invalid --upstream-cache-key-name %q: expected a key name without colon", key)
+		}
+	}
+
+	if (opts.SignProgram == "") != (opts.SignPublicKey == "") {
+		return errors.New("--sign-program and --sign-public-key must be set together")
+	}
+
+	return nil
+}
+
 func parseArgs() (*options, error) {
 	var opts options
 
@@ -296,6 +323,8 @@ func parseArgs() (*options, error) {
 	flag.StringVar(&maxNarSize, "max-nar-size", getEnvOrDefault("NIKS3_MAX_NAR_SIZE", ""),
 		"Maximum uncompressed NAR size accepted for upload (e.g. 2G, 512M). Empty or 0 means unlimited")
 
+	registerUpstreamCacheKeyNames(&opts)
+
 	if err := registerBucketFlags(&opts); err != nil {
 		return nil, err
 	}
@@ -327,8 +356,8 @@ func parseArgs() (*options, error) {
 		"Public key of the signing program in name:base64-public-key format")
 	flag.Parse()
 
-	if (opts.SignProgram == "") != (opts.SignPublicKey == "") {
-		return nil, errors.New("--sign-program and --sign-public-key must be set together")
+	if err := validateOptions(&opts); err != nil {
+		return nil, err
 	}
 
 	var err error

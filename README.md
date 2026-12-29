@@ -80,6 +80,8 @@ niks3 implements the [Nix binary cache specification](https://nixos.org/manual/n
 - **Transactional uploads**: Atomic closure uploads with rollback on failure
 - **Garbage collection**: Reference-tracking GC with configurable retention
 - **Parallel uploads**: Client parallelizes NAR and metadata uploads
+- **Optional upstream cache filter**: Clients can skip non-root closure paths
+  already signed by configured upstream cache keys (`--upstream-cache-key-name`)
 - **[Streaming push](https://github.com/Mic92/niks3/wiki/Streaming-Push)**: `niks3 push --stdin` for long-running producers
 
 ### Operational Features
