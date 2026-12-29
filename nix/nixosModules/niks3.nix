@@ -281,6 +281,10 @@ let
     "--max-nar-size"
     cfg.maxNarSize
   ]
+  ++ lib.concatMap (key: [
+    "--upstream-cache-key-name"
+    key
+  ]) cfg.upstreamCacheKeyNames
   ++ [
     "--cache-priority"
     (toString cfg.priority)
@@ -557,6 +561,21 @@ in
       description = ''
         Maximum uncompressed NAR size accepted for upload (e.g. "2G", "512M").
         Clients skip closures containing larger store paths. Null means unlimited.
+      '';
+    };
+
+    upstreamCacheKeyNames = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "cache.nixos.org-1" ];
+      description = ''
+        Signing key names of upstream caches. When non-empty, clients skip
+        non-root closure paths whose signatures include one of these keys;
+        top-level paths are always uploaded. Empty disables filtering.
+
+        Skipped paths are assumed to remain available from the upstream cache.
+        If an upstream path is garbage collected later, substitution of a
+        closure that references it can fail or fall back to a build from source.
       '';
     };
 

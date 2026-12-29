@@ -111,6 +111,10 @@ type PrepareClosuresResult struct {
 // Each realisation (see QueryRealisations) goes with the path it realises.
 // topLevelPaths specifies which paths are closure roots - one ClosureInfo is created per top-level path.
 func PrepareClosures(topLevelPaths []string, pathInfos map[string]*PathInfo, realisations map[string]*RealisationInfo) (*PrepareClosuresResult, error) {
+	return prepareClosures(topLevelPaths, pathInfos, realisations, nil)
+}
+
+func prepareClosures(topLevelPaths []string, pathInfos map[string]*PathInfo, realisations map[string]*RealisationInfo, excludedPaths map[string]struct{}) (*PrepareClosuresResult, error) {
 	pathInfoByHash := make(map[string]*PathInfo)
 	narKeyToHash := make(map[string]string)
 	logPathsByKey := make(map[string]string)
@@ -119,6 +123,10 @@ func PrepareClosures(topLevelPaths []string, pathInfos map[string]*PathInfo, rea
 	allObjects := make(map[string][]ObjectWithRefs) // storePath -> objects for that path
 
 	for storePath, pathInfo := range pathInfos {
+		if _, excluded := excludedPaths[storePath]; excluded {
+			continue
+		}
+
 		hash, err := GetStorePathHash(storePath)
 		if err != nil {
 			return nil, fmt.Errorf("getting store path hash: %w", err)
@@ -126,17 +134,9 @@ func PrepareClosures(topLevelPaths []string, pathInfos map[string]*PathInfo, rea
 
 		pathInfoByHash[hash] = pathInfo
 
-		// Extract references as object keys (hash.narinfo)
-		var references []string
-
-		for _, ref := range pathInfo.References {
-			refHash, err := GetStorePathHash(ref)
-			if err != nil {
-				return nil, fmt.Errorf("getting reference hash: %w", err)
-			}
-
-			// Store reference as object key (hash.narinfo) so GC can follow it
-			references = append(references, refHash+".narinfo")
+		references, err := objectReferences(pathInfo.References, pathInfos, excludedPaths)
+		if err != nil {
+			return nil, err
 		}
 
 		// NAR file object - use NarHash for content-based deduplication
@@ -236,6 +236,56 @@ func PrepareClosures(topLevelPaths []string, pathInfos map[string]*PathInfo, rea
 	}, nil
 }
 
+// objectReferences resolves a path's references into server object keys for GC.
+// Upstream-filtered references are contracted through so descendants that are
+// still uploaded remain reachable without requiring the filtered path itself.
+func objectReferences(refs []string, pathInfos map[string]*PathInfo, excludedPaths map[string]struct{}) ([]string, error) {
+	references := make([]string, 0, len(refs))
+	seen := make(map[string]struct{}, len(refs))
+
+	var visit func(string) error
+
+	visit = func(storePath string) error {
+		if _, ok := seen[storePath]; ok {
+			return nil
+		}
+
+		seen[storePath] = struct{}{}
+
+		if _, excluded := excludedPaths[storePath]; excluded {
+			info, ok := pathInfos[storePath]
+			if !ok {
+				return nil
+			}
+
+			for _, ref := range info.References {
+				if err := visit(ref); err != nil {
+					return err
+				}
+			}
+
+			return nil
+		}
+
+		refHash, err := GetStorePathHash(storePath)
+		if err != nil {
+			return fmt.Errorf("getting reference hash: %w", err)
+		}
+
+		references = append(references, refHash+".narinfo")
+
+		return nil
+	}
+
+	for _, ref := range refs {
+		if err := visit(ref); err != nil {
+			return nil, err
+		}
+	}
+
+	return references, nil
+}
+
 // computeClosureMembership returns, for each top-level path, the set of store
 // paths reachable from it via references.
 func computeClosureMembership(topLevelPaths []string, pathInfos map[string]*PathInfo) map[string]map[string]bool {
@@ -269,6 +319,62 @@ func computeClosureMembership(topLevelPaths []string, pathInfos map[string]*Path
 	return closureMembership
 }
 
+// upstreamCacheFilterStats counts store paths dropped because they are signed
+// by an upstream cache.
+type upstreamCacheFilterStats struct {
+	Paths    int
+	NarBytes uint64
+}
+
+// findUpstreamCachedPaths finds non-root closure paths whose signatures include
+// a configured upstream cache key name. Top-level paths are always kept. A path
+// signed by an upstream cache is assumed to be available there. The returned
+// set is omitted from uploads without removing paths from pathInfos, so closure
+// traversal and size checks still see the full graph.
+func findUpstreamCachedPaths(topLevelPaths []string, pathInfos map[string]*PathInfo, upstreamCacheKeyNames []string) (map[string]struct{}, upstreamCacheFilterStats) {
+	skipped := make(map[string]struct{})
+	if len(upstreamCacheKeyNames) == 0 || len(pathInfos) == 0 {
+		return skipped, upstreamCacheFilterStats{}
+	}
+
+	upstreamKeys := make(map[string]struct{}, len(upstreamCacheKeyNames))
+	for _, key := range upstreamCacheKeyNames {
+		upstreamKeys[key] = struct{}{}
+	}
+
+	roots := make(map[string]struct{}, len(topLevelPaths))
+	for _, path := range topLevelPaths {
+		roots[path] = struct{}{}
+	}
+
+	var stats upstreamCacheFilterStats
+
+	for path, info := range pathInfos {
+		if _, isRoot := roots[path]; !isRoot && isSignedByUpstreamCache(info.Signatures, upstreamKeys) {
+			stats.Paths++
+			stats.NarBytes += info.NarSize
+			skipped[path] = struct{}{}
+		}
+	}
+
+	return skipped, stats
+}
+
+func isSignedByUpstreamCache(signatures []string, upstreamKeys map[string]struct{}) bool {
+	for _, sig := range signatures {
+		name, _, ok := strings.Cut(sig, ":")
+		if !ok {
+			continue
+		}
+
+		if _, matched := upstreamKeys[name]; matched {
+			return true
+		}
+	}
+
+	return false
+}
+
 // skippedUploads counts store paths (and their uncompressed NAR bytes)
 // dropped by filterOversizedClosures.
 type skippedUploads struct {
@@ -283,6 +389,10 @@ type skippedUploads struct {
 // counts of what was skipped. Skipping only warns, never errors, so pushes
 // and the build hook keep succeeding under a server-side size policy.
 func filterOversizedClosures(topLevelPaths []string, pathInfos map[string]*PathInfo, maxNarSize uint64) ([]string, map[string]*PathInfo, skippedUploads) {
+	return filterOversizedClosuresExcluding(topLevelPaths, pathInfos, maxNarSize, nil)
+}
+
+func filterOversizedClosuresExcluding(topLevelPaths []string, pathInfos map[string]*PathInfo, maxNarSize uint64, excludedPaths map[string]struct{}) ([]string, map[string]*PathInfo, skippedUploads) {
 	if maxNarSize == 0 {
 		return topLevelPaths, pathInfos, skippedUploads{}
 	}
@@ -294,6 +404,10 @@ func filterOversizedClosures(topLevelPaths []string, pathInfos map[string]*PathI
 nextClosure:
 	for _, topLevelPath := range topLevelPaths {
 		for path := range closureMembership[topLevelPath] {
+			if _, excluded := excludedPaths[path]; excluded {
+				continue
+			}
+
 			if info, ok := pathInfos[path]; ok && info.NarSize > maxNarSize {
 				slog.Warn("Skipping closure: path exceeds server max NAR size",
 					"top_level_path", topLevelPath,
@@ -328,6 +442,10 @@ nextClosure:
 	skipped := skippedUploads{Reasons: reasons}
 
 	for path, info := range pathInfos {
+		if _, excluded := excludedPaths[path]; excluded {
+			continue
+		}
+
 		if _, ok := prunedInfos[path]; !ok {
 			skipped.Paths++
 			skipped.NarBytes += info.NarSize
@@ -575,6 +693,34 @@ func (c *Client) pushPaths(ctx context.Context, paths []string) ([]string, map[s
 	return closurePaths, reports, err
 }
 
+func (c *Client) applyUploadFilters(ctx context.Context, resolvedPaths []string, pathInfos map[string]*PathInfo) ([]string, map[string]*PathInfo, map[string]struct{}, skippedUploads) {
+	var (
+		maxNarSize            uint64
+		upstreamCacheKeyNames []string
+	)
+
+	if cfg, err := c.GetCacheConfig(ctx); err != nil {
+		slog.Warn("Failed to fetch cache config, uploading without size or upstream cache filters", "error", err)
+	} else {
+		maxNarSize = cfg.MaxNarSize
+		upstreamCacheKeyNames = cfg.UpstreamCacheKeyNames
+	}
+
+	upstreamFilteredPaths, upstreamFiltered := findUpstreamCachedPaths(resolvedPaths, pathInfos, upstreamCacheKeyNames)
+	if upstreamFiltered.Paths > 0 {
+		slog.Info("Skipped paths already signed by upstream caches",
+			"paths", upstreamFiltered.Paths,
+			"nar_bytes", upstreamFiltered.NarBytes)
+	}
+
+	var skipped skippedUploads
+
+	resolvedPaths, pathInfos, skipped = filterOversizedClosuresExcluding(resolvedPaths, pathInfos, maxNarSize, upstreamFilteredPaths)
+	c.ReportSkippedUploads(ctx, skipped.Paths, skipped.NarBytes)
+
+	return resolvedPaths, pathInfos, upstreamFilteredPaths, skipped
+}
+
 func (c *Client) pushPathsOnce(ctx context.Context, args []string) ([]string, map[string]PathReport, error) {
 	startTime := time.Now()
 
@@ -660,19 +806,9 @@ func (c *Client) pushPathsOnce(ctx context.Context, args []string) ([]string, ma
 		closurePaths = append(closurePaths, storePath)
 	}
 
-	// Skip closures containing paths larger than the server's max NAR size.
-	var maxNarSize uint64
-
-	if cfg, err := c.GetCacheConfig(ctx); err != nil {
-		slog.Warn("Failed to fetch cache config, uploading without size limit", "error", err)
-	} else {
-		maxNarSize = cfg.MaxNarSize
-	}
-
-	var skipped skippedUploads
-
-	resolvedPaths, pathInfos, skipped = filterOversizedClosures(resolvedPaths, pathInfos, maxNarSize)
-	c.ReportSkippedUploads(ctx, skipped.Paths, skipped.NarBytes)
+	// Apply the server's upload filters: upstream-cache filtering first, then
+	// the max NAR size filter.
+	resolvedPaths, pathInfos, upstreamFilteredPaths, skipped := c.applyUploadFilters(ctx, resolvedPaths, pathInfos)
 
 	for p, why := range skipped.Reasons {
 		reports[p] = PathReport{Skipped: why}
@@ -687,7 +823,7 @@ func (c *Client) pushPathsOnce(ctx context.Context, args []string) ([]string, ma
 	realisations := c.queryRealisations(ctx, pathInfos, named)
 
 	// Prepare closures - one per top-level path
-	result, err := PrepareClosures(resolvedPaths, pathInfos, realisations)
+	result, err := prepareClosures(resolvedPaths, pathInfos, realisations, upstreamFilteredPaths)
 	if err != nil {
 		return nil, nil, fmt.Errorf("preparing closures: %w", err)
 	}
@@ -721,7 +857,14 @@ func (c *Client) pushPathsOnce(ctx context.Context, args []string) ([]string, ma
 		}
 	}
 
-	cachedPaths := len(pathInfos) - newPaths
+	uploadedPathCount := len(pathInfos)
+	for path := range upstreamFilteredPaths {
+		if _, ok := pathInfos[path]; ok {
+			uploadedPathCount--
+		}
+	}
+
+	cachedPaths := uploadedPathCount - newPaths
 
 	slog.Info(fmt.Sprintf("Uploading %d paths to %s (%d already cached)", newPaths, c.baseURL.Hostname(), cachedPaths))
 	slog.Debug("Need to upload objects", "pending", len(pendingObjects), "closures", len(pendingByClosureID))

@@ -139,7 +139,7 @@ func setupIsolatedNixStore(tb testing.TB) []string {
 		"NIX_REMOTE=",
 		"_NIX_TEST_NO_SANDBOX=1",
 		//nolint:misspell // "substituters" is the correct Nix config option name
-		"NIX_CONFIG=substituters =\nconnect-timeout = 0\nsandbox = false",
+		"NIX_CONFIG=experimental-features = nix-command flakes\nsubstituters =\nconnect-timeout = 0\nsandbox = false",
 	}
 
 	// Filter out any existing NIX_* environment variables to avoid conflicts
