@@ -170,6 +170,7 @@ var asymmetricAlgs = []string{ //nolint:gochecknoglobals
 	gooidc.ES256, gooidc.ES384, gooidc.ES512,
 	gooidc.PS256, gooidc.PS384, gooidc.PS512,
 	gooidc.EdDSA,
+	gooidc.MLDSA44, gooidc.MLDSA65, gooidc.MLDSA87,
 }
 
 // NewValidator creates a new OIDC validator from config.
