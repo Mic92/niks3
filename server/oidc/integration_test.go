@@ -1,6 +1,8 @@
 package oidc_test
 
 import (
+	"crypto/mldsa"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/Mic92/niks3/server/oidc"
 	"github.com/Mic92/niks3/server/oidc/oidctest"
+	"github.com/go-jose/go-jose/v4"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -45,6 +48,103 @@ func TestValidateToken_ValidToken(t *testing.T) {
 
 	if claims.Provider != "test" {
 		t.Errorf("expected provider 'test', got %q", claims.Provider)
+	}
+}
+
+func TestValidateToken_MLDSA(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		alg    jose.SignatureAlgorithm
+		params mldsa.Parameters
+	}{
+		{jose.MLDSA44, mldsa.MLDSA44()},
+		{jose.MLDSA65, mldsa.MLDSA65()},
+		{jose.MLDSA87, mldsa.MLDSA87()},
+	} {
+		t.Run(string(tc.alg), func(t *testing.T) {
+			t.Parallel()
+
+			kid := string(tc.alg)
+
+			key, err := mldsa.GenerateKey(tc.params)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			jwks, err := json.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
+				Key:       key.PublicKey(),
+				KeyID:     kid,
+				Algorithm: string(tc.alg),
+				Use:       "sig",
+			}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var issuer string
+			mux := http.NewServeMux()
+			mux.HandleFunc("/issuer/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+				err := json.NewEncoder(w).Encode(map[string]any{
+					"issuer":                                issuer,
+					"jwks_uri":                              issuer + "/jwks",
+					"id_token_signing_alg_values_supported": []string{string(tc.alg)},
+				})
+				if err != nil {
+					t.Errorf("writing discovery document: %v", err)
+				}
+			})
+			mux.HandleFunc("/issuer/jwks", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/jwk-set+json")
+				_, _ = w.Write(jwks)
+			})
+			server := httptest.NewServer(mux)
+			defer server.Close()
+			issuer = server.URL + "/issuer"
+
+			ctx, validator := oidctest.NewValidator(t, oidc.Config{
+				AllowInsecure: true,
+				Providers: map[string]*oidc.ProviderConfig{
+					"test": {Issuer: issuer, Audience: "niks3"},
+				},
+			})
+
+			signer, err := jose.NewSigner(jose.SigningKey{Algorithm: tc.alg, Key: key}, &jose.SignerOptions{
+				ExtraHeaders: map[jose.HeaderKey]any{"kid": kid},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			now := time.Now()
+			payload, err := json.Marshal(jwt.MapClaims{
+				"iss": issuer,
+				"aud": "niks3",
+				"sub": "repo:example/project",
+				"iat": now.Unix(),
+				"exp": now.Add(time.Hour).Unix(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			jws, err := signer.Sign(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			token, err := jws.CompactSerialize()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			claims, err := validator.ValidateToken(ctx, token)
+			if err != nil {
+				t.Fatalf("ValidateToken: %v", err)
+			}
+			if claims.Subject != "repo:example/project" {
+				t.Errorf("subject = %q, want %q", claims.Subject, "repo:example/project")
+			}
+		})
 	}
 }
 
